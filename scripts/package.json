@@ -1,0 +1,16 @@
+{
+  "name": "youtubex",
+  "version": "1.0.0",
+  "description": "YouTube X - enhanced YouTube client for Android with background playback, downloader, Gemini and more.",
+  "main": "script.js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/samur005/YTPro-X.git"
+  },
+  "author": "YouTube X",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/samur005/YTPro-X/issues"
+  },
+  "homepage": "https://github.com/samur005/YTPro-X#readme"
+}
