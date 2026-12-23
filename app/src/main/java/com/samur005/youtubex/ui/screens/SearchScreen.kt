@@ -158,6 +158,18 @@ fun SearchScreen(
                     }
                 }
             }
+            state.hasSearched && state.results.isEmpty() -> {
+                Box(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = state.error ?: "По запросу ничего не найдено",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
             state.hasSearched -> {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
                     items(state.results, key = { it.id }) { video ->

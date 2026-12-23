@@ -9,12 +9,20 @@ import com.samur005.youtubex.core.innertube.model.HomeFeedResult
 import com.samur005.youtubex.core.innertube.model.SubscriptionsResult
 import com.samur005.youtubex.core.innertube.model.VideoDetails
 import com.samur005.youtubex.core.innertube.model.VideoItem
+import com.samur005.youtubex.core.innertube.network.LoadErrorDescriber
 import com.samur005.youtubex.core.innertube.network.ProxyConfig
 import com.samur005.youtubex.core.innertube.network.YouTubeHttpClient
 import com.samur005.youtubex.core.innertube.newpipe.StreamExtractorService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import javax.inject.Inject
 import javax.inject.Singleton
+
+/** Список видео вместе с честным описанием ошибки, если список пуст. */
+data class VideoListResult(
+    val videos: List<VideoItem>,
+    val error: String? = null
+)
 
 @Singleton
 class YouTubeRepository @Inject constructor(
@@ -37,39 +45,68 @@ class YouTubeRepository @Inject constructor(
         httpClient.updateProxy(config)
     }
 
-    suspend fun getHomeFeed(chipContinuation: String? = null): HomeFeedResult {
-        val innerTubeResult = runCatching {
-            val root = innerTubeClient.browse("FEwhat_to_watch", continuation = chipContinuation)
-            val chips = if (chipContinuation == null) InnerTubeParsers.parseChips(root) else emptyList()
-            val videos = InnerTubeParsers.parseVideos(root)
-            HomeFeedResult(chips = chips, videos = videos)
-        }.getOrNull()
-
-        if (innerTubeResult != null && innerTubeResult.videos.isNotEmpty()) {
-            return innerTubeResult
+    private inline fun <T> attempt(errors: MutableList<Throwable>, block: () -> T): T? =
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            errors.add(e)
+            null
         }
 
-        val fallbackVideos = runCatching { streamExtractor.getTrendingFallback() }
-            .getOrElse { emptyList() }
+    /**
+     * Главная. Без входа в аккаунт YouTube отдаёт на FEwhat_to_watch только подсказку
+     * «Попробуйте найти что-нибудь» без видео, поэтому дальше пробуем «В тренде»
+     * (NewPipe kiosk) и затем поиск популярных тем.
+     */
+    suspend fun getHomeFeed(chipContinuation: String? = null): HomeFeedResult {
+        val errors = mutableListOf<Throwable>()
+        var chips: List<FeedChip> = emptyList()
+
+        val fromBrowse = attempt(errors) {
+            val root = innerTubeClient.browse("FEwhat_to_watch", continuation = chipContinuation)
+            if (chipContinuation == null) chips = InnerTubeParsers.parseChips(root)
+            InnerTubeParsers.parseVideos(root)
+        }.orEmpty()
+        if (chips.isEmpty()) chips = defaultChips()
+        if (fromBrowse.isNotEmpty()) return HomeFeedResult(chips = chips, videos = fromBrowse)
+
+        val trending = attempt(errors) { streamExtractor.getTrendingFallback() }.orEmpty()
+        if (trending.isNotEmpty()) return HomeFeedResult(chips = chips, videos = trending)
+
+        val popular = mutableListOf<VideoItem>()
+        val seen = HashSet<String>()
+        for (q in listOf("популярные видео", "музыка 2026", "новости сегодня")) {
+            val part = attempt(errors) { searchInternal(q, errors) }.orEmpty()
+            part.forEach { if (seen.add(it.id)) popular.add(it) }
+            if (popular.size >= 20) break
+        }
+        if (popular.isNotEmpty()) return HomeFeedResult(chips = chips, videos = popular)
+
         return HomeFeedResult(
-            chips = defaultChips(),
-            videos = fallbackVideos
+            chips = chips,
+            videos = emptyList(),
+            error = LoadErrorDescriber.describe(errors, "Главная лента пуста")
         )
     }
 
-    suspend fun getShortsFeed(): List<VideoItem> {
-        val fromBrowse = runCatching {
-            val root = innerTubeClient.browse("FEshorts")
-            InnerTubeParsers.parseVideos(root, onlyShorts = true)
-        }.getOrDefault(emptyList())
-        if (fromBrowse.isNotEmpty()) return fromBrowse
+    /** Категория (чип) без continuation — ищем по названию категории, затем через NewPipe. */
+    suspend fun getCategoryFeed(chipTitle: String): VideoListResult = searchWithStatus(chipTitle)
 
-        return runCatching {
-            val root = innerTubeClient.search("#shorts")
-            InnerTubeParsers.parseVideos(root)
-        }.getOrElse {
-            runCatching { streamExtractor.searchFallback("#shorts") }.getOrDefault(emptyList())
-        }
+    suspend fun getShortsFeed(): VideoListResult {
+        val errors = mutableListOf<Throwable>()
+        // FEshorts у WEB-клиента сейчас отвечает HTTP 400, поэтому сразу ищем Shorts.
+        val fromSearch = attempt(errors) {
+            InnerTubeParsers.parseVideos(innerTubeClient.search("#shorts"))
+        }.orEmpty()
+        val shorts = fromSearch.filter { it.isShort }.ifEmpty { fromSearch }
+        if (shorts.isNotEmpty()) return VideoListResult(shorts)
+
+        val fallback = attempt(errors) { streamExtractor.searchFallback("#shorts") }.orEmpty()
+        if (fallback.isNotEmpty()) return VideoListResult(fallback)
+
+        return VideoListResult(emptyList(), LoadErrorDescriber.describe(errors, "Shorts не найдены"))
     }
 
     suspend fun getSubscriptionsFeed(): SubscriptionsResult {
@@ -97,21 +134,30 @@ class YouTubeRepository @Inject constructor(
         }.getOrDefault(emptyList())
     }
 
-    suspend fun search(query: String): List<VideoItem> {
-        val innerTubeVideos = runCatching {
-            val root = innerTubeClient.search(query)
-            InnerTubeParsers.parseVideos(root)
-        }.getOrDefault(emptyList())
-
+    private suspend fun searchInternal(query: String, errors: MutableList<Throwable>): List<VideoItem> {
+        val innerTubeVideos = attempt(errors) {
+            InnerTubeParsers.parseVideos(innerTubeClient.search(query))
+        }.orEmpty()
         if (innerTubeVideos.isNotEmpty()) return innerTubeVideos
-        return runCatching { streamExtractor.searchFallback(query) }.getOrDefault(emptyList())
+        return attempt(errors) { streamExtractor.searchFallback(query) }.orEmpty()
     }
+
+    suspend fun searchWithStatus(query: String): VideoListResult {
+        val errors = mutableListOf<Throwable>()
+        val videos = searchInternal(query, errors)
+        if (videos.isNotEmpty()) return VideoListResult(videos)
+        return VideoListResult(emptyList(), LoadErrorDescriber.describe(errors, "По запросу ничего не найдено"))
+    }
+
+    suspend fun search(query: String): List<VideoItem> = searchWithStatus(query).videos
 
     suspend fun getSearchSuggestions(query: String): List<String> =
         runCatching { innerTubeClient.getSearchSuggestions(query) }.getOrDefault(emptyList())
 
     suspend fun getVideoDetails(videoId: String): VideoDetails =
         streamExtractor.getVideoDetails(videoId)
+
+    fun describeError(t: Throwable): String = LoadErrorDescriber.describe(listOf(t))
 
     private fun defaultChips(): List<FeedChip> = listOf(
         FeedChip("Все"),

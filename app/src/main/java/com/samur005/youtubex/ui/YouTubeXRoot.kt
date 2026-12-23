@@ -84,6 +84,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
     val homeState by viewModel.homeState.collectAsStateWithLifecycle()
     val shorts by viewModel.shortsVideos.collectAsStateWithLifecycle()
     val shortsLoading by viewModel.shortsLoading.collectAsStateWithLifecycle()
+    val shortsError by viewModel.shortsError.collectAsStateWithLifecycle()
     val subsState by viewModel.subsState.collectAsStateWithLifecycle()
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
     val searchHistory by viewModel.searchHistory.collectAsStateWithLifecycle()
@@ -189,6 +190,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                     MainTab.SHORTS -> ShortsScreen(
                         shorts = shorts,
                         isLoading = shortsLoading,
+                        error = shortsError,
                         onPlayShort = { viewModel.openVideo(it.id) },
                         onDownloadShort = { viewModel.openDownloadSheetForVideoId(it.id) },
                         onRefresh = { viewModel.loadShorts() }

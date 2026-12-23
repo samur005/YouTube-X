@@ -67,7 +67,8 @@ data class SearchUiState(
     val suggestions: List<String> = emptyList(),
     val results: List<VideoItem> = emptyList(),
     val isSearching: Boolean = false,
-    val hasSearched: Boolean = false
+    val hasSearched: Boolean = false,
+    val error: String? = null
 )
 
 @HiltViewModel
@@ -107,6 +108,9 @@ class MainViewModel @Inject constructor(
 
     private val _shortsLoading = MutableStateFlow(false)
     val shortsLoading: StateFlow<Boolean> = _shortsLoading.asStateFlow()
+
+    private val _shortsError = MutableStateFlow<String?>(null)
+    val shortsError: StateFlow<String?> = _shortsError.asStateFlow()
 
     private val _subsState = MutableStateFlow(SubscriptionsUiState())
     val subsState: StateFlow<SubscriptionsUiState> = _subsState.asStateFlow()
@@ -246,8 +250,14 @@ class MainViewModel @Inject constructor(
             runCatching {
                 if (chipIndex > 0 && continuation == null && chips.getOrNull(chipIndex) != null) {
                     val chipTitle = chips[chipIndex].title
-                    val searched = repository.search(chipTitle)
-                    _homeState.update { it.copy(isLoading = false, videos = searched) }
+                    val searched = repository.getCategoryFeed(chipTitle)
+                    _homeState.update {
+                        it.copy(
+                            isLoading = false,
+                            videos = searched.videos,
+                            error = if (searched.videos.isEmpty()) searched.error else null
+                        )
+                    }
                 } else {
                     val res = repository.getHomeFeed(continuation)
                     _homeState.update { current ->
@@ -255,7 +265,9 @@ class MainViewModel @Inject constructor(
                             isLoading = false,
                             chips = if (res.chips.isNotEmpty()) res.chips else current.chips,
                             videos = res.videos,
-                            error = if (res.videos.isEmpty()) "Не удалось загрузить ленту. Проверьте интернет или прокси в настройках." else null
+                            error = if (res.videos.isEmpty()) {
+                                res.error ?: "Главная лента пуста. Техническая деталь: причина не определена."
+                            } else null
                         )
                     }
                 }
@@ -263,7 +275,7 @@ class MainViewModel @Inject constructor(
                 _homeState.update {
                     it.copy(
                         isLoading = false,
-                        error = err.localizedMessage ?: "Ошибка загрузки ленты"
+                        error = repository.describeError(err)
                     )
                 }
             }
@@ -274,7 +286,11 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             _shortsLoading.value = true
             runCatching { repository.getShortsFeed() }
-                .onSuccess { _shortsVideos.value = it }
+                .onSuccess {
+                    _shortsVideos.value = it.videos
+                    _shortsError.value = if (it.videos.isEmpty()) it.error else null
+                }
+                .onFailure { _shortsError.value = repository.describeError(it) }
             _shortsLoading.value = false
         }
     }
@@ -316,8 +332,15 @@ class MainViewModel @Inject constructor(
         _searchState.update { it.copy(query = trimmed, isSearching = true, hasSearched = true, suggestions = emptyList()) }
         viewModelScope.launch {
             searchHistoryDao.upsert(SearchHistoryEntity(trimmed, System.currentTimeMillis()))
-            val results = runCatching { repository.search(trimmed) }.getOrDefault(emptyList())
-            _searchState.update { it.copy(results = results, isSearching = false) }
+            val result = runCatching { repository.searchWithStatus(trimmed) }
+                .getOrElse { com.samur005.youtubex.core.innertube.repository.VideoListResult(emptyList(), repository.describeError(it)) }
+            _searchState.update {
+                it.copy(
+                    results = result.videos,
+                    isSearching = false,
+                    error = if (result.videos.isEmpty()) result.error else null
+                )
+            }
         }
     }
 
@@ -342,7 +365,7 @@ class MainViewModel @Inject constructor(
                 }
                 .onFailure { err ->
                     _isLoadingVideo.value = false
-                    _statusMessage.value = "Ошибка открытия видео: ${err.localizedMessage ?: "неизвестная"}"
+                    _statusMessage.value = "Ошибка открытия видео. ${repository.describeError(err)}"
                 }
         }
     }

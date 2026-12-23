@@ -108,7 +108,8 @@ data class FeedChip(
 
 data class HomeFeedResult(
     val chips: List<FeedChip>,
-    val videos: List<VideoItem>
+    val videos: List<VideoItem>,
+    val error: String? = null
 )
 
 data class SubscriptionsResult(

@@ -44,7 +44,8 @@ fun ShortsScreen(
     onPlayShort: (VideoItem) -> Unit,
     onDownloadShort: (VideoItem) -> Unit,
     onRefresh: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    error: String? = null
 ) {
     if (isLoading && shorts.isEmpty()) {
         Box(
@@ -66,7 +67,11 @@ fun ShortsScreen(
             contentAlignment = Alignment.Center
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Нет Shorts для отображения", color = Color.White)
+                Text(
+                    text = error ?: "Нет Shorts для отображения",
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 24.dp)
+                )
                 Spacer(modifier = Modifier.height(8.dp))
                 IconButton(onClick = onRefresh) {
                     Icon(Icons.Default.Refresh, contentDescription = "Обновить", tint = Color.White)

@@ -1,5 +1,6 @@
 package com.samur005.youtubex.core.innertube.api
 
+import com.samur005.youtubex.core.innertube.network.LoadErrorDescriber
 import com.samur005.youtubex.core.innertube.network.YouTubeHttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -97,8 +98,11 @@ class InnerTubeClient @Inject constructor(
 
         httpClient.client().newCall(reqBuilder.build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful || raw.isBlank()) {
-                error("InnerTube $endpoint HTTP ${resp.code}")
+            if (!resp.isSuccessful) {
+                throw LoadErrorDescriber.HttpStatusException(resp.code, "InnerTube $endpoint")
+            }
+            if (raw.isBlank()) {
+                error("InnerTube $endpoint: пустой ответ (HTTP ${resp.code})")
             }
             return json.parseToJsonElement(raw)
         }
