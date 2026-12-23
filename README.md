@@ -43,6 +43,10 @@
 ./gradlew assembleDebug
 ```
 
+Подписанный release APK: путь к файлу свойств ключа задаётся переменной окружения `YOUTUBEX_KEYSTORE_PROPERTIES` или строкой `youtubeX.keystoreProperties=...` в `local.properties` (оба файла не попадают в git). Без ключа `assembleRelease` собирает неподписанный APK.
+
 Готовый APK собирается автоматически через **GitHub Actions** (`.github/workflows/build.yml`) и доступен во вкладке **Actions → Artifacts**.
 
-> Предыдущая версия v2.0.8 сохранена в ветке `legacy-v2`.
+> Предыдущая версия v2.0.8 (старое приложение YouTube X на WebView) теперь находится в репозитории [samur005/YouTube-XXX](https://github.com/samur005/YouTube-XXX). У него другой пакет (`com.google.android.youtube.pro`), поэтому новое приложение устанавливается рядом с ним, а не обновляет его.
+>
+> Папка `scripts/` в этом репозитории нужна только для того, чтобы уже установленные копии старого приложения v2.x продолжали работать (они загружают эти скрипты через jsDelivr). Не удаляйте её.
