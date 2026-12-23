@@ -1,8 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-	<string name="app_name" translatable="false">YouTube X</string>
-	<string name="grant_mic">Пожалуйста, предоставьте разрешение на микрофон для использования распознавания речи</string>
-	<string name="grant_storage">Пожалуйста, предоставьте разрешение на хранилище для скачивания файлов</string>
-	<string name="no_pip">К сожалению, PIP не поддерживается на вашей версии Android</string>
-	<string name="dl_started">Загрузка начата</string>
-	<string name="dl">Скачать</string>
+    <string name="app_name">YouTube X</string>
 </resources>

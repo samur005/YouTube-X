@@ -1,0 +1,379 @@
+package com.samur005.youtubex.ui
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.samur005.youtubex.core.database.dao.SearchHistoryDao
+import com.samur005.youtubex.core.database.dao.WatchHistoryDao
+import com.samur005.youtubex.core.database.entity.DownloadEntity
+import com.samur005.youtubex.core.database.entity.SearchHistoryEntity
+import com.samur005.youtubex.core.database.entity.WatchHistoryEntity
+import com.samur005.youtubex.core.downloader.DownloadManager
+import com.samur005.youtubex.core.innertube.model.AccountState
+import com.samur005.youtubex.core.innertube.model.AudioStreamOption
+import com.samur005.youtubex.core.innertube.model.ChannelItem
+import com.samur005.youtubex.core.innertube.model.FeedChip
+import com.samur005.youtubex.core.innertube.model.VideoDetails
+import com.samur005.youtubex.core.innertube.model.VideoItem
+import com.samur005.youtubex.core.innertube.model.VideoStreamOption
+import com.samur005.youtubex.core.innertube.network.ProxyConfig
+import com.samur005.youtubex.core.innertube.repository.YouTubeRepository
+import com.samur005.youtubex.core.player.NowPlayingState
+import com.samur005.youtubex.core.player.PlayerController
+import com.samur005.youtubex.core.ui.theme.ColorStyle
+import com.samur005.youtubex.core.ui.theme.ThemeMode
+import com.samur005.youtubex.data.AppIconManager
+import com.samur005.youtubex.data.AppIconStyle
+import com.samur005.youtubex.data.AppSettings
+import com.samur005.youtubex.data.AppSettingsStore
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+data class HomeUiState(
+    val isLoading: Boolean = true,
+    val chips: List<FeedChip> = emptyList(),
+    val selectedChipIndex: Int = 0,
+    val videos: List<VideoItem> = emptyList(),
+    val error: String? = null
+)
+
+data class SubscriptionsUiState(
+    val isLoading: Boolean = false,
+    val channels: List<ChannelItem> = emptyList(),
+    val videos: List<VideoItem> = emptyList()
+)
+
+data class SearchUiState(
+    val query: String = "",
+    val suggestions: List<String> = emptyList(),
+    val results: List<VideoItem> = emptyList(),
+    val isSearching: Boolean = false,
+    val hasSearched: Boolean = false
+)
+
+@HiltViewModel
+class MainViewModel @Inject constructor(
+    private val repository: YouTubeRepository,
+    val playerController: PlayerController,
+    private val downloadManager: DownloadManager,
+    private val watchHistoryDao: WatchHistoryDao,
+    private val searchHistoryDao: SearchHistoryDao,
+    private val settingsStore: AppSettingsStore,
+    private val appIconManager: AppIconManager
+) : ViewModel() {
+
+    val settings: StateFlow<AppSettings> = settingsStore.settings
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
+
+    val accountState: StateFlow<AccountState> = repository.accountState
+    val nowPlaying: StateFlow<NowPlayingState> = playerController.state
+
+    val downloads: StateFlow<List<DownloadEntity>> = downloadManager.downloads
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val watchHistory: StateFlow<List<WatchHistoryEntity>> = watchHistoryDao.observeRecent()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val searchHistory: StateFlow<List<SearchHistoryEntity>> = searchHistoryDao.observeRecent()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _homeState = MutableStateFlow(HomeUiState())
+    val homeState: StateFlow<HomeUiState> = _homeState.asStateFlow()
+
+    private val _shortsVideos = MutableStateFlow<List<VideoItem>>(emptyList())
+    val shortsVideos: StateFlow<List<VideoItem>> = _shortsVideos.asStateFlow()
+
+    private val _shortsLoading = MutableStateFlow(false)
+    val shortsLoading: StateFlow<Boolean> = _shortsLoading.asStateFlow()
+
+    private val _subsState = MutableStateFlow(SubscriptionsUiState())
+    val subsState: StateFlow<SubscriptionsUiState> = _subsState.asStateFlow()
+
+    private val _searchState = MutableStateFlow(SearchUiState())
+    val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
+
+    private val _isPlayerExpanded = MutableStateFlow(false)
+    val isPlayerExpanded: StateFlow<Boolean> = _isPlayerExpanded.asStateFlow()
+
+    private val _isLoadingVideo = MutableStateFlow(false)
+    val isLoadingVideo: StateFlow<Boolean> = _isLoadingVideo.asStateFlow()
+
+    private val _downloadSheetDetails = MutableStateFlow<VideoDetails?>(null)
+    val downloadSheetDetails: StateFlow<VideoDetails?> = _downloadSheetDetails.asStateFlow()
+
+    private val _statusMessage = MutableStateFlow<String?>(null)
+    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+
+    private var suggestionJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            settings.collect { s ->
+                playerController.backgroundPlaybackEnabled = s.backgroundPlayback
+                repository.updateProxy(s.proxyConfig)
+            }
+        }
+        loadHomeFeed()
+        loadShorts()
+        loadSubscriptions()
+    }
+
+    fun loadHomeFeed(chipIndex: Int = 0) {
+        viewModelScope.launch {
+            val chips = _homeState.value.chips
+            val continuation = chips.getOrNull(chipIndex)?.browseParams
+            _homeState.update { it.copy(isLoading = true, selectedChipIndex = chipIndex, error = null) }
+            runCatching {
+                if (chipIndex > 0 && continuation == null && chips.getOrNull(chipIndex) != null) {
+                    val chipTitle = chips[chipIndex].title
+                    val searched = repository.search(chipTitle)
+                    _homeState.update { it.copy(isLoading = false, videos = searched) }
+                } else {
+                    val res = repository.getHomeFeed(continuation)
+                    _homeState.update { current ->
+                        current.copy(
+                            isLoading = false,
+                            chips = if (res.chips.isNotEmpty()) res.chips else current.chips,
+                            videos = res.videos,
+                            error = if (res.videos.isEmpty()) "Не удалось загрузить ленту. Проверьте интернет или прокси в настройках." else null
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                _homeState.update {
+                    it.copy(
+                        isLoading = false,
+                        error = err.localizedMessage ?: "Ошибка загрузки ленты"
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadShorts() {
+        viewModelScope.launch {
+            _shortsLoading.value = true
+            runCatching { repository.getShortsFeed() }
+                .onSuccess { _shortsVideos.value = it }
+            _shortsLoading.value = false
+        }
+    }
+
+    fun loadSubscriptions() {
+        viewModelScope.launch {
+            _subsState.update { it.copy(isLoading = true) }
+            runCatching { repository.getSubscriptionsFeed() }
+                .onSuccess { res ->
+                    _subsState.value = SubscriptionsUiState(
+                        isLoading = false,
+                        channels = res.channels,
+                        videos = res.videos
+                    )
+                }
+                .onFailure {
+                    _subsState.update { it.copy(isLoading = false) }
+                }
+        }
+    }
+
+    fun onSearchQueryChanged(query: String) {
+        _searchState.update { it.copy(query = query) }
+        suggestionJob?.cancel()
+        if (query.isBlank()) {
+            _searchState.update { it.copy(suggestions = emptyList()) }
+            return
+        }
+        suggestionJob = viewModelScope.launch {
+            delay(250)
+            val suggestions = repository.getSearchSuggestions(query)
+            _searchState.update { it.copy(suggestions = suggestions) }
+        }
+    }
+
+    fun submitSearch(query: String = _searchState.value.query) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return
+        _searchState.update { it.copy(query = trimmed, isSearching = true, hasSearched = true, suggestions = emptyList()) }
+        viewModelScope.launch {
+            searchHistoryDao.upsert(SearchHistoryEntity(trimmed, System.currentTimeMillis()))
+            val results = runCatching { repository.search(trimmed) }.getOrDefault(emptyList())
+            _searchState.update { it.copy(results = results, isSearching = false) }
+        }
+    }
+
+    fun deleteSearchHistory(query: String) {
+        viewModelScope.launch { searchHistoryDao.delete(query) }
+    }
+
+    fun openVideo(videoId: String, audioOnly: Boolean = false) {
+        _isPlayerExpanded.value = true
+        _isLoadingVideo.value = true
+        viewModelScope.launch {
+            val savedPosition = watchHistoryDao.getByVideoId(videoId)?.positionMs ?: 0L
+            runCatching { repository.getVideoDetails(videoId) }
+                .onSuccess { details ->
+                    _isLoadingVideo.value = false
+                    playerController.playVideo(
+                        details = details,
+                        preferredMaxHeight = settings.value.defaultQualityHeight,
+                        audioOnly = audioOnly,
+                        resumePositionMs = savedPosition
+                    )
+                }
+                .onFailure { err ->
+                    _isLoadingVideo.value = false
+                    _statusMessage.value = "Ошибка открытия видео: ${err.localizedMessage ?: "неизвестная"}"
+                }
+        }
+    }
+
+    fun openDownloadSheetForVideoId(videoId: String) {
+        val currentDetails = nowPlaying.value.videoDetails
+        if (currentDetails != null && currentDetails.id == videoId) {
+            _downloadSheetDetails.value = currentDetails
+            return
+        }
+        viewModelScope.launch {
+            _statusMessage.value = "Загрузка форматов для скачивания..."
+            runCatching { repository.getVideoDetails(videoId) }
+                .onSuccess { details ->
+                    _statusMessage.value = null
+                    _downloadSheetDetails.value = details
+                }
+                .onFailure {
+                    _statusMessage.value = "Не удалось получить потоки для скачивания"
+                }
+        }
+    }
+
+    fun openDownloadSheet(details: VideoDetails) {
+        _downloadSheetDetails.value = details
+    }
+
+    fun dismissDownloadSheet() {
+        _downloadSheetDetails.value = null
+    }
+
+    fun startVideoDownload(details: VideoDetails, stream: VideoStreamOption) {
+        _downloadSheetDetails.value = null
+        viewModelScope.launch {
+            downloadManager.enqueueVideoDownload(
+                details = details,
+                stream = stream,
+                exportToMediaStore = settings.value.saveToMediaStore
+            )
+            _statusMessage.value = "Загрузка видео (${stream.label}) добавлена в очередь"
+        }
+    }
+
+    fun startAudioDownload(details: VideoDetails, audio: AudioStreamOption) {
+        _downloadSheetDetails.value = null
+        viewModelScope.launch {
+            downloadManager.enqueueAudioDownload(
+                details = details,
+                audio = audio,
+                exportToMediaStore = settings.value.saveToMediaStore
+            )
+            _statusMessage.value = "Загрузка музыки (${audio.label}) добавлена в очередь"
+        }
+    }
+
+    fun playOfflineDownload(entity: DownloadEntity) {
+        val path = entity.filePath ?: return
+        _isPlayerExpanded.value = true
+        playerController.playLocalFile(
+            videoId = entity.videoId,
+            title = entity.title,
+            author = entity.author,
+            thumbnailUrl = entity.thumbnailUrl,
+            filePath = path,
+            isAudioOnly = entity.isAudioOnly
+        )
+    }
+
+    fun cancelDownload(id: String) {
+        viewModelScope.launch { downloadManager.cancelDownload(id) }
+    }
+
+    fun deleteDownload(entity: DownloadEntity) {
+        viewModelScope.launch { downloadManager.deleteDownload(entity) }
+    }
+
+    fun expandPlayer() {
+        _isPlayerExpanded.value = true
+    }
+
+    fun collapsePlayer() {
+        _isPlayerExpanded.value = false
+    }
+
+    fun closePlayer() {
+        _isPlayerExpanded.value = false
+        playerController.stopAndClear()
+    }
+
+    fun onWebViewCookiesCaptured(rawCookies: String) {
+        repository.saveLoginCookies(rawCookies, "Аккаунт YouTube")
+        _statusMessage.value = "Вход в аккаунт выполнен!"
+        loadHomeFeed()
+        loadSubscriptions()
+    }
+
+    fun signOut() {
+        repository.signOut()
+        _subsState.value = SubscriptionsUiState()
+        _statusMessage.value = "Вы вышли из аккаунта"
+        loadHomeFeed()
+    }
+
+    fun clearWatchHistory() {
+        viewModelScope.launch { watchHistoryDao.clearAll() }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { settingsStore.setThemeMode(mode) }
+    }
+
+    fun setColorStyle(style: ColorStyle) {
+        viewModelScope.launch { settingsStore.setColorStyle(style) }
+    }
+
+    fun setAppIcon(style: AppIconStyle) {
+        viewModelScope.launch {
+            settingsStore.setAppIcon(style)
+            appIconManager.applyIcon(style)
+            _statusMessage.value = "Иконка изменена на: ${style.label}"
+        }
+    }
+
+    fun setBackgroundPlayback(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.setBackgroundPlayback(enabled) }
+    }
+
+    fun setDefaultQuality(height: Int) {
+        viewModelScope.launch { settingsStore.setDefaultQuality(height) }
+    }
+
+    fun setSaveToMediaStore(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.setSaveToMediaStore(enabled) }
+    }
+
+    fun saveProxyConfig(config: ProxyConfig) {
+        viewModelScope.launch {
+            settingsStore.setProxyConfig(config)
+            _statusMessage.value = "Настройки прокси сохранены"
+        }
+    }
+
+    fun consumeStatusMessage() {
+        _statusMessage.value = null
+    }
+}
