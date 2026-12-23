@@ -73,8 +73,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        runCatching { com.samur005.youtubex.web.WebPlayerRegistry.current?.onAppForegrounded() }
+    }
+
     override fun onStop() {
         super.onStop()
+        // Веб-плеер не умеет играть в фоне: ставим на паузу при сворачивании приложения.
+        if (!isChangingConfigurations) runCatching { com.samur005.youtubex.web.WebPlayerRegistry.current?.onAppBackgrounded() }
         if (!isChangingConfigurations) {
             playerController.onAppBackgrounded()
         }

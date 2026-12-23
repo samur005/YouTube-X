@@ -86,7 +86,8 @@ class MainViewModel @Inject constructor(
     private val sponsorBlockClient: SponsorBlockClient,
     private val returnDislikeClient: ReturnYouTubeDislikeClient,
     private val networkTypeDetector: NetworkTypeDetector,
-    val updateManager: com.samur005.youtubex.update.UpdateManager
+    val updateManager: com.samur005.youtubex.update.UpdateManager,
+    @dagger.hilt.android.qualifiers.ApplicationContext private val appContext: android.content.Context
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = settingsStore.settings
@@ -157,8 +158,10 @@ class MainViewModel @Inject constructor(
             settings.collect { s ->
                 playerController.backgroundPlaybackEnabled = s.backgroundPlayback
                 repository.updateProxy(s.proxyConfig)
+                com.samur005.youtubex.web.WebSessionManager.applyProxy(s.proxyConfig)
             }
         }
+        com.samur005.youtubex.web.WebSessionManager.restoreCookiesIfMissing(repository.storedCookieHeader())
         loadHomeFeed()
         loadShorts()
         loadSubscriptions()
@@ -364,6 +367,17 @@ class MainViewModel @Inject constructor(
     private var commentsJob: Job? = null
     private var currentOpen: OpenRequest? = null
 
+    val webPlayer = com.samur005.youtubex.web.WebPlayerController(appContext).also { com.samur005.youtubex.web.WebPlayerRegistry.current = it }
+    val webPlayerState = webPlayer.state
+
+    /** true — видео открыто в веб-плеере YouTube (нативное извлечение получило LOGIN_REQUIRED). */
+    private val _webPlayerVideoId = MutableStateFlow<String?>(null)
+    val webPlayerVideoId: StateFlow<String?> = _webPlayerVideoId.asStateFlow()
+
+    /** Видео, которое нужно повторить после входа в аккаунт. */
+    private var pendingAfterSignIn: OpenRequest? = null
+    private var forceNativeForVideo: String? = null
+
     private data class OpenRequest(val videoId: String, val audioOnly: Boolean, val preview: VideoPreview?)
 
     /**
@@ -382,6 +396,26 @@ class MainViewModel @Inject constructor(
         _videoLoadStage.value = "details"
         playerController.clearLoadError()
 
+        val signedIn = repository.isSignedIn()
+        val forceNative = forceNativeForVideo == videoId
+        forceNativeForVideo = null
+        if (com.samur005.youtubex.core.innertube.web.PlaybackFallbackPolicy.skipNativeExtraction(
+                signedIn,
+                com.samur005.youtubex.web.WebSessionManager.rememberedBotCheckAt(appContext),
+                System.currentTimeMillis(),
+                forceNative
+            )
+        ) {
+            openJob = viewModelScope.launch {
+                val saved = runCatching { watchHistoryDao.getByVideoId(videoId) }.getOrNull()
+                val pv = preview ?: saved?.let { VideoPreview(it.title, it.author, it.thumbnailUrl) }
+                playerController.showPreview(videoId, pv?.title.orEmpty(), pv?.channelName.orEmpty(), pv?.thumbnailUrl.orEmpty())
+                startWebPlayer(videoId)
+            }
+            return
+        }
+        stopWebPlayer()
+
         openJob = viewModelScope.launch {
             val saved = runCatching { watchHistoryDao.getByVideoId(videoId) }.getOrNull()
             val pv = preview ?: saved?.let { VideoPreview(it.title, it.author, it.thumbnailUrl) }
@@ -392,7 +426,7 @@ class MainViewModel @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                failVideoLoad(videoId, "details", t, null)
+                if (!handleBotCheck(videoId, t)) failVideoLoad(videoId, "details", t, null)
                 return@launch
             }
             if (currentOpen?.videoId != videoId) return@launch
@@ -422,6 +456,61 @@ class MainViewModel @Inject constructor(
         val req = currentOpen ?: return
         openVideo(req.videoId, req.audioOnly, req.preview)
     }
+
+    /** «Попробовать обычный плеер»: забывает отметку о LOGIN_REQUIRED и пробует нативное извлечение. */
+    fun retryNativePlayer() {
+        val req = currentOpen ?: return
+        com.samur005.youtubex.web.WebSessionManager.setRememberedBotCheckAt(appContext, 0L)
+        forceNativeForVideo = req.videoId
+        openVideo(req.videoId, req.audioOnly, req.preview)
+    }
+
+    private fun handleBotCheck(videoId: String, t: Throwable): Boolean {
+        val policy = com.samur005.youtubex.core.innertube.web.PlaybackFallbackPolicy
+        val kind = policy.classify(t)
+        val action = policy.decide(kind, repository.isSignedIn())
+        if (action == com.samur005.youtubex.core.innertube.web.FallbackAction.SHOW_ERROR) return false
+        com.samur005.youtubex.web.WebSessionManager.setRememberedBotCheckAt(appContext, System.currentTimeMillis())
+        if (action == com.samur005.youtubex.core.innertube.web.FallbackAction.OPEN_WEB_PLAYER) {
+            startWebPlayer(videoId)
+            return true
+        }
+        // Не вошёл: понятное объяснение и кнопка входа; исходный текст — только в диагностике.
+        pendingAfterSignIn = currentOpen
+        failVideoLoad(
+            videoId, "details", t, null,
+            overrideMessage = "YouTube просит войти в аккаунт при просмотре с этого IP-адреса. Войдите в свой аккаунт, и видео откроется снова.",
+            needsSignIn = true
+        )
+        return true
+    }
+
+    private fun startWebPlayer(videoId: String) {
+        if (currentOpen?.videoId != videoId) return
+        playerController.stopPlaybackKeepInfo()
+        playerController.clearLoadError()
+        _videoLoadError.value = null
+        _isLoadingVideo.value = false
+        _videoLoadStage.value = "web"
+        com.samur005.youtubex.web.WebSessionManager.restoreCookiesIfMissing(repository.storedCookieHeader())
+        _webPlayerVideoId.value = videoId
+        webPlayer.open(videoId)
+    }
+
+    private fun stopWebPlayer() {
+        if (_webPlayerVideoId.value != null) {
+            _webPlayerVideoId.value = null
+            webPlayer.close()
+        }
+    }
+
+    /** Кнопка «Войти в аккаунт» на странице видео. */
+    fun onSignInRequestedFromVideo() {
+        if (pendingAfterSignIn == null) pendingAfterSignIn = currentOpen
+    }
+
+    fun storedCookiesForWebView(): String? = repository.storedCookieHeader()
+
 
     private suspend fun loadDetailsBounded(videoId: String): VideoDetails {
         val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -485,7 +574,9 @@ class MainViewModel @Inject constructor(
         stage: String,
         error: Throwable?,
         playerMessage: String?,
-        httpCode: Int? = null
+        httpCode: Int? = null,
+        overrideMessage: String? = null,
+        needsSignIn: Boolean = false
     ) {
         if (currentOpen?.videoId != videoId) return
         _isLoadingVideo.value = false
@@ -518,7 +609,7 @@ class MainViewModel @Inject constructor(
             appendLine("Прокси: ${repository.proxyModeName()}")
             append("Время: ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", java.util.Locale.US).format(java.util.Date())}")
         }
-        val err = VideoLoadError(videoId = videoId, stage = stage, message = reason, diagnostics = diag)
+        val err = VideoLoadError(videoId = videoId, stage = stage, message = overrideMessage ?: reason, diagnostics = diag, needsSignIn = needsSignIn)
         _videoLoadError.value = err
         playerController.stopPlaybackKeepInfo()
         playerController.setLoadError(videoId, reason)
@@ -599,6 +690,7 @@ class MainViewModel @Inject constructor(
 
     fun playOfflineDownload(entity: DownloadEntity) {
         val path = entity.filePath ?: return
+        stopWebPlayer()
         openJob?.cancel()
         watchdogJob?.cancel()
         commentsJob?.cancel()
@@ -633,6 +725,8 @@ class MainViewModel @Inject constructor(
     }
 
     fun closePlayer() {
+        stopWebPlayer()
+        pendingAfterSignIn = null
         openJob?.cancel()
         watchdogJob?.cancel()
         commentsJob?.cancel()
@@ -645,12 +739,22 @@ class MainViewModel @Inject constructor(
 
     fun onWebViewCookiesCaptured(rawCookies: String) {
         repository.saveLoginCookies(rawCookies, "Аккаунт YouTube")
+        com.samur005.youtubex.web.WebSessionManager.flushCookies()
+        val pending = pendingAfterSignIn
+        pendingAfterSignIn = null
+        if (com.samur005.youtubex.core.innertube.web.PlaybackFallbackPolicy.shouldRetryAfterSignIn(pending?.videoId, repository.isSignedIn()) && pending != null) {
+            openVideo(pending.videoId, pending.audioOnly, pending.preview)
+        }
         _statusMessage.value = "Вход в аккаунт выполнен!"
         loadHomeFeed()
         loadSubscriptions()
     }
 
     fun signOut() {
+        stopWebPlayer()
+        pendingAfterSignIn = null
+        com.samur005.youtubex.web.WebSessionManager.setRememberedBotCheckAt(appContext, 0L)
+        com.samur005.youtubex.web.WebSessionManager.clearWebViewSession(appContext)
         repository.signOut()
         _subsState.value = SubscriptionsUiState()
         _statusMessage.value = "Вы вышли из аккаунта"
@@ -692,7 +796,9 @@ class MainViewModel @Inject constructor(
     fun saveProxyConfig(config: ProxyConfig) {
         viewModelScope.launch {
             settingsStore.setProxyConfig(config)
-            _statusMessage.value = "Настройки прокси сохранены"
+            repository.updateProxy(config)
+            val webStatus = com.samur005.youtubex.web.WebSessionManager.applyProxy(config)
+            _statusMessage.value = "Настройки прокси сохранены. $webStatus"
         }
     }
 

@@ -104,7 +104,11 @@ fun WatchScreen(
     showDislikes: Boolean = true,
     dislikeCount: Long? = null,
     loadError: com.samur005.youtubex.ui.VideoLoadError? = null,
-    onRetryLoad: () -> Unit = {}
+    onRetryLoad: () -> Unit = {},
+    webPlayer: com.samur005.youtubex.web.WebPlayerController? = null,
+    onRetryNative: () -> Unit = {},
+    onSignInForVideo: () -> Unit = {},
+    onWebPlayerNotice: (String) -> Unit = {}
 ) {
     var isFullscreen by remember { mutableStateOf(false) }
     var showDescription by remember { mutableStateOf(false) }
@@ -241,7 +245,9 @@ fun WatchScreen(
                     .background(Color.Black)
             }
         ) {
-            if (state.isAudioOnly) {
+            if (webPlayer != null) {
+                WebPlayerSurface(controller = webPlayer)
+            } else if (state.isAudioOnly) {
                 AsyncImage(
                     model = state.thumbnailUrl,
                     contentDescription = state.title,
@@ -297,13 +303,7 @@ fun WatchScreen(
                 )
             }
 
-            if (loadError != null) {
-                VideoLoadErrorPanel(
-                    error = loadError,
-                    onRetry = onRetryLoad,
-                    modifier = Modifier.align(Alignment.Center)
-                )
-            }
+            // Ошибка показывается один раз — в карточке под видео (VideoLoadErrorDetails).
 
             // Маркеры сегментов SponsorBlock на полосе прогресса
             if (sponsorSegments.isNotEmpty() && !state.isAudioOnly) {
@@ -447,9 +447,13 @@ fun WatchScreen(
                             modifier = Modifier.clickable { showDescription = !showDescription }
                         )
                     }
+                    if (webPlayer != null) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        WebPlayerNotice(onRetryNative = onRetryNative)
+                    }
                     if (loadError != null) {
                         Spacer(modifier = Modifier.height(8.dp))
-                        VideoLoadErrorDetails(error = loadError, onRetry = onRetryLoad)
+                        VideoLoadErrorDetails(error = loadError, onRetry = onRetryLoad, onSignIn = onSignInForVideo)
                     } else state.errorMessage?.let { err ->
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
@@ -877,7 +881,8 @@ private fun VideoLoadErrorPanel(
 @Composable
 private fun VideoLoadErrorDetails(
     error: com.samur005.youtubex.ui.VideoLoadError,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onSignIn: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var copied by remember { mutableStateOf(false) }
@@ -893,8 +898,11 @@ private fun VideoLoadErrorDetails(
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        if (error.needsSignIn) {
+            SignInRequiredActions(onSignIn = onSignIn, onRetry = onRetry)
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(onClick = onRetry) { Text("Повторить") }
+            if (!error.needsSignIn) TextButton(onClick = onRetry) { Text("Повторить") }
             TextButton(onClick = {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                 cm.setPrimaryClip(android.content.ClipData.newPlainText("YouTube X диагностика", error.diagnostics))

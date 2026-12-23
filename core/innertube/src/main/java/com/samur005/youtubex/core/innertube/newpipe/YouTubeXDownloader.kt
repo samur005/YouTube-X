@@ -48,10 +48,16 @@ class YouTubeXDownloader @Inject constructor(
             }
         }
 
-        if (url.contains("youtube.com", ignoreCase = true)) {
+        // Cookies аккаунта — только на HTTPS-хосты YouTube (точное совпадение хоста, не contains).
+        // Запрос плеера NewPipeExtractor 0.27.1 идёт клиентом VISIONOS на youtubei.googleapis.com без
+        // cookies; веб-вход туда не передаём — для этого случая есть веб-плеер.
+        if (com.samur005.youtubex.core.innertube.web.YouTubeHosts.maySendLoginCookies(url)) {
             val cookie = authCookieStore.getCookieHeader()
             if (!cookie.isNullOrBlank()) {
-                okBuilder.header("Cookie", cookie)
+                val existing = okBuilder.build().header("Cookie")
+                val merged = if (existing.isNullOrBlank() || existing.contains("SAPISID")) cookie
+                    else existing + "; " + cookie
+                okBuilder.header("Cookie", merged)
             }
         }
 

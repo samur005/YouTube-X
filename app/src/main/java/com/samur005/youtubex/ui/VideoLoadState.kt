@@ -12,7 +12,9 @@ data class VideoLoadError(
     val videoId: String,
     val stage: String,
     val message: String,
-    val diagnostics: String
+    val diagnostics: String,
+    /** Показать кнопку «Войти в аккаунт». */
+    val needsSignIn: Boolean = false
 )
 
 class VideoLoadTimeoutException(val timeoutMs: Long, cause: Throwable?) :

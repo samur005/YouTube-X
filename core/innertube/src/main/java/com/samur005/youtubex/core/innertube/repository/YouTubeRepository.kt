@@ -37,6 +37,10 @@ class YouTubeRepository @Inject constructor(
         authCookieStore.saveCookies(rawCookie, accountName)
     }
 
+    fun isSignedIn(): Boolean = authCookieStore.isSignedIn()
+
+    fun storedCookieHeader(): String? = authCookieStore.getCookieHeader()
+
     fun signOut() {
         authCookieStore.clear()
     }

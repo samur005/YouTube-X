@@ -94,6 +94,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsStateWithLifecycle()
     val isLoadingVideo by viewModel.isLoadingVideo.collectAsStateWithLifecycle()
     val videoLoadError by viewModel.videoLoadError.collectAsStateWithLifecycle()
+    val webPlayerVideoId by viewModel.webPlayerVideoId.collectAsStateWithLifecycle()
     val updateManager = viewModel.updateManager
     val updateState by updateManager.state.collectAsStateWithLifecycle()
     val updatePrefs by updateManager.prefs.collectAsStateWithLifecycle()
@@ -172,6 +173,8 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
 
     BackHandler(enabled = isPlayerExpanded || overlay != OverlayScreen.NONE) {
         when {
+            isPlayerExpanded && webPlayerVideoId != null && viewModel.webPlayer.isFullscreen -> viewModel.webPlayer.hideFullscreen()
+            isPlayerExpanded && webPlayerVideoId != null && viewModel.webPlayer.goBackInPage() -> Unit
             isPlayerExpanded -> viewModel.collapsePlayer()
             overlay != OverlayScreen.NONE -> overlay = OverlayScreen.NONE
         }
@@ -195,7 +198,10 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                         MiniPlayerBar(
                             state = nowPlaying,
                             onExpand = { viewModel.expandPlayer() },
-                            onTogglePlayPause = { viewModel.playerController.togglePlayPause() },
+                            onTogglePlayPause = {
+                                if (webPlayerVideoId != null) viewModel.webPlayer.pauseVideo()
+                                else viewModel.playerController.togglePlayPause()
+                            },
                             onClose = { viewModel.closePlayer() }
                         )
                     }
@@ -352,7 +358,13 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                 showDislikes = settings.returnDislikeEnabled,
                 dislikeCount = dislikeCount,
                 loadError = videoLoadError,
-                onRetryLoad = { viewModel.retryOpenVideo() }
+                onRetryLoad = { viewModel.retryOpenVideo() },
+                webPlayer = if (webPlayerVideoId != null) viewModel.webPlayer else null,
+                onRetryNative = { viewModel.retryNativePlayer() },
+                onSignInForVideo = {
+                    viewModel.onSignInRequestedFromVideo()
+                    overlay = OverlayScreen.LOGIN
+                }
             )
         }
 
