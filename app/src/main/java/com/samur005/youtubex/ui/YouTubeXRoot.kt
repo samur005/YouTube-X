@@ -92,6 +92,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
     val nowPlaying by viewModel.nowPlaying.collectAsStateWithLifecycle()
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsStateWithLifecycle()
+    val shortsViewer by viewModel.shortsViewer.collectAsStateWithLifecycle()
     val isLoadingVideo by viewModel.isLoadingVideo.collectAsStateWithLifecycle()
     val videoLoadError by viewModel.videoLoadError.collectAsStateWithLifecycle()
     val webPlayerVideoId by viewModel.webPlayerVideoId.collectAsStateWithLifecycle()
@@ -171,8 +172,11 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
         } else homeState
     }
 
-    BackHandler(enabled = isPlayerExpanded || overlay != OverlayScreen.NONE) {
+    BackHandler(enabled = shortsViewer != null || isPlayerExpanded || overlay != OverlayScreen.NONE) {
         when {
+            shortsViewer != null && viewModel.shortsWebPlayer.isFullscreen -> viewModel.shortsWebPlayer.hideFullscreen()
+            shortsViewer != null -> viewModel.closeShortsViewer()
+            overlay == OverlayScreen.LOGIN -> overlay = OverlayScreen.NONE
             isPlayerExpanded && webPlayerVideoId != null && viewModel.webPlayer.isFullscreen -> viewModel.webPlayer.hideFullscreen()
             isPlayerExpanded && webPlayerVideoId != null && viewModel.webPlayer.goBackInPage() -> Unit
             isPlayerExpanded -> viewModel.collapsePlayer()
@@ -238,7 +242,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                     MainTab.HOME -> HomeScreen(
                         state = visibleHomeState,
                         onChipSelected = { viewModel.loadHomeFeed(it) },
-                        onVideoClick = { viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl)) },
+                        onVideoClick = { viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl), source = com.samur005.youtubex.core.innertube.web.OpenSource.FEED, itemIsShort = it.isShort) },
                         onDownloadClick = { viewModel.openDownloadSheetForVideoId(it.id) },
                         onRetry = { viewModel.loadHomeFeed(visibleHomeState.selectedChipIndex) }
                     )
@@ -246,7 +250,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                         shorts = shorts,
                         isLoading = shortsLoading,
                         error = shortsError,
-                        onPlayShort = { viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl)) },
+                        onPlayShort = { viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl), source = com.samur005.youtubex.core.innertube.web.OpenSource.SHORTS_TAB, itemIsShort = it.isShort) },
                         onDownloadShort = { viewModel.openDownloadSheetForVideoId(it.id) },
                         onRefresh = { viewModel.loadShorts() }
                     )
@@ -254,7 +258,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                         accountState = accountState,
                         state = subsState,
                         onSignInClick = { overlay = OverlayScreen.LOGIN },
-                        onVideoClick = { viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl)) },
+                        onVideoClick = { viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl), source = com.samur005.youtubex.core.innertube.web.OpenSource.FEED, itemIsShort = it.isShort) },
                         onDownloadClick = { viewModel.openDownloadSheetForVideoId(it.id) },
                         onRefresh = { viewModel.loadSubscriptions() }
                     )
@@ -265,7 +269,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                         onSignInClick = { overlay = OverlayScreen.LOGIN },
                         onSignOutClick = { viewModel.signOut() },
                         onOpenSettings = { overlay = OverlayScreen.SETTINGS },
-                        onHistoryVideoClick = { viewModel.openVideo(it) },
+                        onHistoryVideoClick = { viewModel.openVideo(it, source = com.samur005.youtubex.core.innertube.web.OpenSource.HISTORY) },
                         onClearHistory = { viewModel.clearWatchHistory() },
                         onPlayDownload = { viewModel.playOfflineDownload(it) },
                         onCancelDownload = { viewModel.cancelDownload(it) },
@@ -286,7 +290,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                 onDeleteHistory = { viewModel.deleteSearchHistory(it) },
                 onVideoClick = {
                     overlay = OverlayScreen.NONE
-                    viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl))
+                    viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl), source = com.samur005.youtubex.core.innertube.web.OpenSource.FEED, itemIsShort = it.isShort)
                 },
                 onDownloadClick = { viewModel.openDownloadSheetForVideoId(it.id) }
             )
@@ -345,7 +349,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                 onSelectQuality = { viewModel.playerController.selectQuality(it) },
                 onSelectSpeed = { viewModel.playerController.setPlaybackSpeed(it) },
                 onOpenDownloadSheet = { viewModel.openDownloadSheet(it) },
-                onRelatedVideoClick = { viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl)) },
+                onRelatedVideoClick = { viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl), source = com.samur005.youtubex.core.innertube.web.OpenSource.RELATED, itemIsShort = it.isShort) },
                 gesturesEnabled = settings.playerGesturesEnabled,
                 onSeekBy = { viewModel.playerController.seekBy(it) },
                 onTemporarySpeed = { speed ->
@@ -365,6 +369,14 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                     viewModel.onSignInRequestedFromVideo()
                     overlay = OverlayScreen.LOGIN
                 }
+            )
+        }
+
+        shortsViewer?.let { sv ->
+            com.samur005.youtubex.ui.screens.ShortsViewerScreen(
+                viewModel = viewModel,
+                state = sv,
+                onSignIn = { overlay = OverlayScreen.LOGIN }
             )
         }
 

@@ -25,7 +25,9 @@ data class WebPlayerState(
     val videoId: String? = null,
     val active: Boolean = false,
     val pageLoading: Boolean = false,
-    val blockedNavigation: String? = null
+    val blockedNavigation: String? = null,
+    /** Цвет фона страницы YouTube: светлый или тёмный (по теме приложения). */
+    val dark: Boolean = false
 )
 
 /**
@@ -34,12 +36,18 @@ data class WebPlayerState(
  * поэтому сворачивание в мини-плеер и поворот не перезагружают страницу.
  * JS-мостов нет: код страницы не получает доступа к cookies через приложение.
  */
-class WebPlayerController(private val appContext: Context) {
+class WebPlayerController(private val appContext: Context, private val shortsMode: Boolean = false) {
     private val _state = MutableStateFlow(WebPlayerState())
     val state: StateFlow<WebPlayerState> = _state.asStateFlow()
 
     var webView: WebView? = null
         private set
+
+    /** Пользователь перешёл на другое видео внутри страницы YouTube: id и признак Shorts. */
+    var onVideoNavigated: ((videoId: String, isShorts: Boolean) -> Unit)? = null
+    /** Заголовок страницы после загрузки (для названия текущего видео). */
+    var onPageTitle: ((videoId: String, title: String) -> Unit)? = null
+    private var darkTheme = false
 
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
@@ -47,14 +55,15 @@ class WebPlayerController(private val appContext: Context) {
 
     companion object {
         fun watchUrl(videoId: String): String = "https://m.youtube.com/watch?v=" + Uri.encode(videoId)
+        fun shortsUrl(videoId: String): String = "https://m.youtube.com/shorts/" + Uri.encode(videoId)
         private val ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(): WebView {
         webView?.let { return it }
-        val wv = WebView(appContext)
-        wv.setBackgroundColor(Color.BLACK)
+        val wv = WebView(themedContext())
+        wv.setBackgroundColor(if (darkTheme) Color.BLACK else Color.WHITE)
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -86,8 +95,24 @@ class WebPlayerController(private val appContext: Context) {
                 _state.value = _state.value.copy(pageLoading = true)
             }
 
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                if (shortsMode || !_state.value.active) return
+                val parsed = com.samur005.youtubex.core.innertube.web.ShortsRouting.parseLink(url) ?: return
+                if (parsed.videoId == _state.value.videoId) return
+                _state.value = _state.value.copy(videoId = parsed.videoId)
+                onVideoNavigated?.invoke(parsed.videoId, parsed.isShortsUrl)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (pendingClearHistory) {
+                    pendingClearHistory = false
+                    view?.clearHistory()
+                }
                 _state.value = _state.value.copy(pageLoading = false)
+                val vid = _state.value.videoId
+                val title = view?.title
+                if (!shortsMode && vid != null && !title.isNullOrBlank()) onPageTitle?.invoke(vid, title)
                 WebSessionManager.flushCookies()
             }
         }
@@ -113,6 +138,23 @@ class WebPlayerController(private val appContext: Context) {
 
     var currentActivity: Activity? = null
 
+    /**
+     * Тема страницы: WebView сообщает сайту prefers-color-scheme по ночному режиму своего контекста.
+     * Тема приложения задаётся в Compose, а не в конфигурации Activity, поэтому WebView создаётся
+     * в контексте с нужным uiMode. Смена темы применяется при следующем открытии плеера.
+     */
+    fun setDarkTheme(dark: Boolean) {
+        darkTheme = dark
+        _state.value = _state.value.copy(dark = dark)
+    }
+
+    private fun themedContext(): Context {
+        val cfg = android.content.res.Configuration(appContext.resources.configuration)
+        val night = if (darkTheme) android.content.res.Configuration.UI_MODE_NIGHT_YES else android.content.res.Configuration.UI_MODE_NIGHT_NO
+        cfg.uiMode = (cfg.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK.inv()) or night
+        return appContext.createConfigurationContext(cfg)
+    }
+
     fun hideFullscreen(): Boolean {
         val v = fullscreenView ?: return false
         (v.parent as? ViewGroup)?.removeView(v)
@@ -136,8 +178,20 @@ class WebPlayerController(private val appContext: Context) {
         val wv = ensureWebView()
         if (_state.value.active && _state.value.videoId == videoId) return
         _state.value = WebPlayerState(videoId = videoId, active = true, pageLoading = true)
-        wv.loadUrl(watchUrl(videoId))
+        wv.loadUrl(if (shortsMode) shortsUrl(videoId) else watchUrl(videoId))
     }
+
+    /** Загружает другой Short в том же WebView, заменяя запись в истории (кнопка «Назад» выходит сразу). */
+    fun openReplacing(videoId: String) {
+        if (!ID_REGEX.matches(videoId)) return
+        val wv = ensureWebView()
+        _state.value = WebPlayerState(videoId = videoId, active = true, pageLoading = true)
+        val url = if (shortsMode) shortsUrl(videoId) else watchUrl(videoId)
+        wv.loadUrl(url)
+        pendingClearHistory = true
+    }
+
+    @Volatile private var pendingClearHistory = false
 
     fun reload() {
         webView?.reload()

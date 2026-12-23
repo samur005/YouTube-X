@@ -233,8 +233,11 @@ fun WatchScreen(
             .let { if (!isFullscreen) it.statusBarsPadding() else it }
     ) {
         // Video Player Surface
+        if (webPlayer != null && !isFullscreen) {
+            WebPlayerTopBar(onCollapse = onCollapse, onRetryNative = onRetryNative)
+        }
         Box(
-            modifier = if (isFullscreen) {
+            modifier = if (isFullscreen || webPlayer != null) {
                 Modifier
                     .fillMaxSize()
                     .background(Color.Black)
@@ -296,7 +299,7 @@ fun WatchScreen(
                 )
             }
 
-            if (loadError == null && (isLoadingVideo || state.isBuffering)) {
+            if (webPlayer == null && loadError == null && (isLoadingVideo || state.isBuffering)) {
                 CircularProgressIndicator(
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.align(Alignment.Center)
@@ -393,7 +396,7 @@ fun WatchScreen(
                 }
             }
 
-            IconButton(
+            if (webPlayer == null) IconButton(
                 onClick = onCollapse,
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -406,7 +409,7 @@ fun WatchScreen(
                 )
             }
 
-            IconButton(
+            if (webPlayer == null) IconButton(
                 onClick = { isFullscreen = !isFullscreen },
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -420,7 +423,7 @@ fun WatchScreen(
             }
         }
 
-        if (isFullscreen) return@Column
+        if (isFullscreen || webPlayer != null) return@Column
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -908,6 +911,46 @@ private fun VideoLoadErrorDetails(
                 cm.setPrimaryClip(android.content.ClipData.newPlainText("YouTube X диагностика", error.diagnostics))
                 copied = true
             }) { Text(if (copied) "Скопировано" else "Скопировать диагностику") }
+        }
+    }
+}
+
+
+/** Тонкая панель над страницей YouTube в веб-режиме. */
+@Composable
+private fun WebPlayerTopBar(onCollapse: () -> Unit, onRetryNative: () -> Unit) {
+    var showLimits by remember { mutableStateOf(false) }
+    Column(modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onCollapse) {
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowDown,
+                    contentDescription = "Свернуть",
+                    tint = MaterialTheme.colorScheme.onBackground
+                )
+            }
+            Text(
+                text = "Веб-плеер YouTube · ограничения",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).clickable { showLimits = !showLimits }.padding(vertical = 8.dp)
+            )
+            TextButton(onClick = onRetryNative) { Text("Обычный плеер", maxLines = 1) }
+        }
+        if (showLimits) {
+            Text(
+                text = "YouTube потребовал вход или проверку для обычного плеера, поэтому открыта страница YouTube с вашим входом. " +
+                    "Недоступны: фоновое воспроизведение, скачивание, SponsorBlock, выбор качества и скорости в приложении, жесты. " +
+                    "Качество и скорость можно менять в плеере YouTube. Рекламу YouTube страница может показывать.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+            )
         }
     }
 }

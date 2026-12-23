@@ -128,7 +128,8 @@ class StreamExtractorService @Inject constructor(
             audioStreams = audio,
             subtitles = subtitles,
             relatedVideos = related,
-            comments = emptyList()
+            comments = emptyList(),
+            isShortForm = runCatching { info.isShortFormContent }.getOrDefault(false)
         )
     }
 

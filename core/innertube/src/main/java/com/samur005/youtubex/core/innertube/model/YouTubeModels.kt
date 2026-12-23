@@ -89,7 +89,9 @@ data class VideoDetails(
     val audioStreams: List<AudioStreamOption>,
     val subtitles: List<SubtitleTrack>,
     val relatedVideos: List<VideoItem>,
-    val comments: List<CommentItem> = emptyList()
+    val comments: List<CommentItem> = emptyList(),
+    /** Short-form (Shorts) по данным YouTube (StreamInfo.isShortFormContent). */
+    val isShortForm: Boolean = false
 ) {
     fun bestAudioForMp4(): AudioStreamOption? {
         return audioStreams

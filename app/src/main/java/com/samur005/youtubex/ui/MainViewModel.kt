@@ -378,18 +378,191 @@ class MainViewModel @Inject constructor(
     private var pendingAfterSignIn: OpenRequest? = null
     private var forceNativeForVideo: String? = null
 
-    private data class OpenRequest(val videoId: String, val audioOnly: Boolean, val preview: VideoPreview?)
+    private data class OpenRequest(
+        val videoId: String,
+        val audioOnly: Boolean,
+        val preview: VideoPreview?,
+        val source: com.samur005.youtubex.core.innertube.web.OpenSource = com.samur005.youtubex.core.innertube.web.OpenSource.OTHER,
+        val itemIsShort: Boolean = false
+    )
 
     /**
      * Открывает видео. [preview] — данные карточки (название, канал, превью), которые показываются
      * сразу. Загрузка ограничена по времени: либо видео начинает играть, либо на странице
      * появляется понятная ошибка с кнопкой «Повторить». Бесконечного «Загрузка...» быть не должно.
      */
-    fun openVideo(videoId: String, audioOnly: Boolean = false, preview: VideoPreview? = null) {
+    // ---- Shorts ----
+    private val _shortsViewer = MutableStateFlow<ShortsViewerState?>(null)
+    val shortsViewer: StateFlow<ShortsViewerState?> = _shortsViewer.asStateFlow()
+
+    private fun knownShort(videoId: String): Boolean = shortsVideos.value.any { it.id == videoId }
+
+    /** Открывает Shorts в листалке, начиная с выбранного. */
+    fun openShort(videoId: String, preview: VideoPreview? = null, source: com.samur005.youtubex.core.innertube.web.OpenSource = com.samur005.youtubex.core.innertube.web.OpenSource.OTHER, feed: List<VideoItem>? = null) {
         openJob?.cancel()
         watchdogJob?.cancel()
         commentsJob?.cancel()
-        currentOpen = OpenRequest(videoId, audioOnly, preview)
+        stopWebPlayer()
+        playerController.stopPlaybackKeepInfo()
+        _videoLoadError.value = null
+        _isLoadingVideo.value = false
+        currentOpen = OpenRequest(videoId, false, preview, source, true)
+        val pool = feed ?: (shortsVideos.value + homeVideosForShorts())
+        val queue = com.samur005.youtubex.core.innertube.web.ShortsRouting.buildShortsQueue(videoId, pool.filter { it.isShort || it.id == videoId || source == com.samur005.youtubex.core.innertube.web.OpenSource.SHORTS_TAB }.map { it.id })
+        val meta = pool.associateBy { it.id }.toMutableMap()
+        if (preview != null && !meta.containsKey(videoId)) {
+            meta[videoId] = VideoItem(id = videoId, title = preview.title, channelName = preview.channelName, thumbnailUrl = preview.thumbnailUrl, isShort = true)
+        }
+        val remembered = com.samur005.youtubex.web.WebSessionManager.rememberedBotCheckAt(appContext)
+        val webNow = repository.isSignedIn() && com.samur005.youtubex.core.innertube.web.PlaybackFallbackPolicy.skipNativeExtraction(
+            true, remembered, System.currentTimeMillis(), forceNative = false
+        )
+        _shortsViewer.value = ShortsViewerState(
+            queue = queue.ifEmpty { listOf(videoId) },
+            items = meta,
+            webMode = webNow,
+            signedIn = repository.isSignedIn()
+        )
+        _isPlayerExpanded.value = false
+    }
+
+    private fun homeVideosForShorts(): List<VideoItem> = runCatching { homeState.value.videos }.getOrDefault(emptyList())
+
+    fun closeShortsViewer() {
+        _shortsViewer.value = null
+        shortsWebPlayer.close()
+    }
+
+    /** Переключение режима листалки на веб (после LOGIN_REQUIRED). */
+    fun shortsUseWebMode() {
+        _shortsViewer.update { it?.copy(webMode = true, nativeFailedBotCheck = false) }
+    }
+
+    fun shortsRetryNative() {
+        com.samur005.youtubex.web.WebSessionManager.setRememberedBotCheckAt(appContext, 0L)
+        _shortsViewer.update { it?.copy(webMode = false, nativeFailedBotCheck = false) }
+    }
+
+    fun shortsMarkBotCheck(signedIn: Boolean) {
+        com.samur005.youtubex.web.WebSessionManager.setRememberedBotCheckAt(appContext, System.currentTimeMillis())
+        if (signedIn) _shortsViewer.update { it?.copy(webMode = true) }
+        else _shortsViewer.update { it?.copy(nativeFailedBotCheck = true) }
+    }
+
+    fun updateShortMeta(videoId: String, title: String?, channel: String?) {
+        _shortsViewer.update { st ->
+            if (st == null) null else {
+                val old = st.items[videoId]
+                val item = (old ?: VideoItem(id = videoId, title = "", channelName = "", thumbnailUrl = "", isShort = true)).copy(
+                    title = title?.takeIf { it.isNotBlank() } ?: old?.title.orEmpty(),
+                    channelName = channel?.takeIf { it.isNotBlank() && it != "Shorts" } ?: old?.channelName.orEmpty()
+                )
+                st.copy(items = st.items + (videoId to item))
+            }
+        }
+    }
+
+    fun appendShorts(more: List<VideoItem>) {
+        _shortsViewer.update { st ->
+            if (st == null) null else {
+                val add = more.filter { it.isShort }.map { it.id }.filter { it !in st.queue }
+                st.copy(queue = st.queue + add, items = st.items + more.associateBy { it.id })
+            }
+        }
+    }
+
+    suspend fun loadShortDetails(videoId: String): VideoDetails = loadDetailsBounded(videoId)
+
+    fun shortsBotCheckKind(t: Throwable) = com.samur005.youtubex.core.innertube.web.PlaybackFallbackPolicy.classify(t)
+
+    fun isSignedInNow() = repository.isSignedIn()
+
+    suspend fun loadMoreShortsFeed(): List<VideoItem> = runCatching { repository.getShortsFeed().videos }.getOrDefault(emptyList())
+
+    val shortsWebPlayer = com.samur005.youtubex.web.WebPlayerController(appContext, shortsMode = true)
+
+    /** Тема приложения для страниц YouTube в WebView (prefers-color-scheme). */
+    fun setWebTheme(dark: Boolean) {
+        webPlayer.setDarkTheme(dark)
+        shortsWebPlayer.setDarkTheme(dark)
+    }
+
+    init {
+        webPlayer.onVideoNavigated = { id, isShorts -> onWebPageNavigated(id, isShorts) }
+        webPlayer.onPageTitle = { id, title -> onWebPageTitle(id, title) }
+    }
+
+    /** Внутри страницы YouTube открыли другое видео: текущее видео приложения следует за ним. */
+    private fun onWebPageNavigated(videoId: String, isShorts: Boolean) {
+        if (_webPlayerVideoId.value == null) return
+        if (isShorts) {
+            // Shorts, открытый со страницы просмотра, показываем в листалке Shorts.
+            stopWebPlayer()
+            openShort(videoId, null, com.samur005.youtubex.core.innertube.web.OpenSource.RELATED)
+            return
+        }
+        openJob?.cancel()
+        watchdogJob?.cancel()
+        commentsJob?.cancel()
+        currentOpen = OpenRequest(videoId, false, null)
+        _webPlayerVideoId.value = videoId
+        viewModelScope.launch {
+            val saved = runCatching { watchHistoryDao.getByVideoId(videoId) }.getOrNull()
+            if (_webPlayerVideoId.value != videoId) return@launch
+            playerController.showPreview(videoId, saved?.title.orEmpty(), saved?.author.orEmpty(),
+                saved?.thumbnailUrl ?: ("https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg"))
+            recordWebHistory(videoId, saved?.title.orEmpty(), saved?.author.orEmpty())
+        }
+    }
+
+    private fun onWebPageTitle(videoId: String, rawTitle: String) {
+        if (_webPlayerVideoId.value != videoId) return
+        val title = rawTitle.removeSuffix(" - YouTube").trim()
+        if (title.isBlank() || title == "YouTube") return
+        val np = nowPlaying.value
+        if (np.videoId == videoId && np.title == title) return
+        val channel = if (np.videoId == videoId) np.channelName else ""
+        playerController.showPreview(videoId, title, channel, "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg")
+        viewModelScope.launch { recordWebHistory(videoId, title, channel) }
+    }
+
+    private suspend fun recordWebHistory(videoId: String, title: String, channel: String) {
+        if (title.isBlank()) return
+        val old = runCatching { watchHistoryDao.getByVideoId(videoId) }.getOrNull()
+        runCatching {
+            watchHistoryDao.upsert(
+                WatchHistoryEntity(
+                    videoId = videoId,
+                    title = title,
+                    author = channel.ifBlank { old?.author.orEmpty() },
+                    thumbnailUrl = "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg",
+                    durationText = old?.durationText.orEmpty(),
+                    positionMs = old?.positionMs ?: 0L,
+                    durationMs = old?.durationMs ?: 0L,
+                    watchedAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun openVideo(
+        videoId: String,
+        audioOnly: Boolean = false,
+        preview: VideoPreview? = null,
+        source: com.samur005.youtubex.core.innertube.web.OpenSource = com.samur005.youtubex.core.innertube.web.OpenSource.OTHER,
+        itemIsShort: Boolean = false
+    ) {
+        val routing = com.samur005.youtubex.core.innertube.web.ShortsRouting
+        if (!audioOnly && routing.isShort(source, itemIsShort || knownShort(videoId))) {
+            openShort(videoId, preview, source)
+            return
+        }
+        if (_shortsViewer.value != null) closeShortsViewer()
+
+        openJob?.cancel()
+        watchdogJob?.cancel()
+        commentsJob?.cancel()
+        currentOpen = OpenRequest(videoId, audioOnly, preview, source, itemIsShort)
         _isPlayerExpanded.value = true
         _isLoadingVideo.value = true
         _videoLoadError.value = null
@@ -430,6 +603,12 @@ class MainViewModel @Inject constructor(
                 return@launch
             }
             if (currentOpen?.videoId != videoId) return@launch
+            if (!audioOnly && details.isShortForm) {
+                _isLoadingVideo.value = false
+                playerController.stopPlaybackKeepInfo()
+                openShort(videoId, preview ?: VideoPreview(details.title, details.channelName, details.thumbnailUrl), source)
+                return@launch
+            }
 
             _videoLoadStage.value = "player"
             try {
@@ -725,6 +904,7 @@ class MainViewModel @Inject constructor(
     }
 
     fun closePlayer() {
+        if (_shortsViewer.value != null) closeShortsViewer()
         stopWebPlayer()
         pendingAfterSignIn = null
         openJob?.cancel()

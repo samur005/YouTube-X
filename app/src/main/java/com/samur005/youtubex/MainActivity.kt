@@ -44,6 +44,7 @@ class MainActivity : ComponentActivity() {
             val isDark = resolveIsDark(settings.themeMode, isSystemInDarkTheme())
 
             LaunchedEffect(isDark) {
+                viewModel.setWebTheme(isDark)
                 enableEdgeToEdge(
                     statusBarStyle = if (isDark) {
                         SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
