@@ -32,6 +32,9 @@ import com.samur005.youtubex.data.AppSettingsStore
 import com.samur005.youtubex.data.NetworkTypeDetector
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
+import com.samur005.youtubex.BuildConfig
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -82,7 +85,8 @@ class MainViewModel @Inject constructor(
     private val appIconManager: AppIconManager,
     private val sponsorBlockClient: SponsorBlockClient,
     private val returnDislikeClient: ReturnYouTubeDislikeClient,
-    private val networkTypeDetector: NetworkTypeDetector
+    private val networkTypeDetector: NetworkTypeDetector,
+    val updateManager: com.samur005.youtubex.update.UpdateManager
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = settingsStore.settings
@@ -348,26 +352,192 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch { searchHistoryDao.delete(query) }
     }
 
-    fun openVideo(videoId: String, audioOnly: Boolean = false) {
+    // ---- Загрузка страницы видео: стадия, ошибка, диагностика ----
+    private val _videoLoadError = MutableStateFlow<VideoLoadError?>(null)
+    val videoLoadError: StateFlow<VideoLoadError?> = _videoLoadError.asStateFlow()
+
+    private val _videoLoadStage = MutableStateFlow("")
+    val videoLoadStage: StateFlow<String> = _videoLoadStage.asStateFlow()
+
+    private var openJob: Job? = null
+    private var watchdogJob: Job? = null
+    private var commentsJob: Job? = null
+    private var currentOpen: OpenRequest? = null
+
+    private data class OpenRequest(val videoId: String, val audioOnly: Boolean, val preview: VideoPreview?)
+
+    /**
+     * Открывает видео. [preview] — данные карточки (название, канал, превью), которые показываются
+     * сразу. Загрузка ограничена по времени: либо видео начинает играть, либо на странице
+     * появляется понятная ошибка с кнопкой «Повторить». Бесконечного «Загрузка...» быть не должно.
+     */
+    fun openVideo(videoId: String, audioOnly: Boolean = false, preview: VideoPreview? = null) {
+        openJob?.cancel()
+        watchdogJob?.cancel()
+        commentsJob?.cancel()
+        currentOpen = OpenRequest(videoId, audioOnly, preview)
         _isPlayerExpanded.value = true
         _isLoadingVideo.value = true
-        viewModelScope.launch {
-            val savedPosition = watchHistoryDao.getByVideoId(videoId)?.positionMs ?: 0L
-            runCatching { repository.getVideoDetails(videoId) }
-                .onSuccess { details ->
-                    _isLoadingVideo.value = false
-                    playerController.playVideo(
-                        details = details,
-                        preferredMaxHeight = preferredQualityForActiveNetwork(),
-                        audioOnly = audioOnly,
-                        resumePositionMs = savedPosition
-                    )
-                }
-                .onFailure { err ->
-                    _isLoadingVideo.value = false
-                    _statusMessage.value = "Ошибка открытия видео. ${repository.describeError(err)}"
-                }
+        _videoLoadError.value = null
+        _videoLoadStage.value = "details"
+        playerController.clearLoadError()
+
+        openJob = viewModelScope.launch {
+            val saved = runCatching { watchHistoryDao.getByVideoId(videoId) }.getOrNull()
+            val pv = preview ?: saved?.let { VideoPreview(it.title, it.author, it.thumbnailUrl) }
+            playerController.showPreview(videoId, pv?.title.orEmpty(), pv?.channelName.orEmpty(), pv?.thumbnailUrl.orEmpty())
+
+            val details: VideoDetails = try {
+                loadDetailsBounded(videoId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                failVideoLoad(videoId, "details", t, null)
+                return@launch
+            }
+            if (currentOpen?.videoId != videoId) return@launch
+
+            _videoLoadStage.value = "player"
+            try {
+                playerController.playVideo(
+                    details = details,
+                    preferredMaxHeight = preferredQualityForActiveNetwork(),
+                    audioOnly = audioOnly,
+                    resumePositionMs = saved?.positionMs ?: 0L
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                failVideoLoad(videoId, "player", t, null)
+                return@launch
+            }
+            _isLoadingVideo.value = false
+            startPlaybackWatchdog(videoId)
+            loadCommentsLater(videoId)
         }
+    }
+
+    /** Повторить загрузку текущего видео после ошибки. */
+    fun retryOpenVideo() {
+        val req = currentOpen ?: return
+        openVideo(req.videoId, req.audioOnly, req.preview)
+    }
+
+    private suspend fun loadDetailsBounded(videoId: String): VideoDetails {
+        val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+        val timer = viewModelScope.launch {
+            delay(VideoLoadLimits.DETAILS_TIMEOUT_MS)
+            timedOut.set(true)
+            // NewPipeExtractor блокирует поток и не видит отмену корутины — рвём его HTTP-вызовы.
+            repository.cancelExtractionCalls()
+        }
+        try {
+            return repository.getVideoDetails(videoId)
+        } catch (t: Throwable) {
+            if (timedOut.get()) throw VideoLoadTimeoutException(VideoLoadLimits.DETAILS_TIMEOUT_MS, t)
+            throw t
+        } finally {
+            timer.cancel()
+        }
+    }
+
+    private fun startPlaybackWatchdog(videoId: String) {
+        watchdogJob?.cancel()
+        watchdogJob = viewModelScope.launch {
+            val started = System.currentTimeMillis()
+            while (System.currentTimeMillis() - started < VideoLoadLimits.PLAYBACK_START_TIMEOUT_MS) {
+                delay(500L)
+                val np = playerController.state.value
+                if (np.videoId != videoId) return@launch
+                if (np.errorMessage != null && _videoLoadError.value == null) {
+                    // Ошибка плеера (сеть, формат, HTTP-код потока)
+                    val code = playerController.lastPlaybackHttpCode
+                    failVideoLoad(videoId, "playback", null, np.errorMessage, code)
+                    return@launch
+                }
+                if (playerController.hasStartedRendering || (np.isPlaying && !np.isBuffering)) {
+                    _videoLoadStage.value = "playing"
+                    return@launch
+                }
+            }
+            val np = playerController.state.value
+            if (np.videoId == videoId && _videoLoadError.value == null) {
+                failVideoLoad(
+                    videoId, "playback",
+                    VideoLoadTimeoutException(VideoLoadLimits.PLAYBACK_START_TIMEOUT_MS, null), null
+                )
+            }
+        }
+    }
+
+    private fun loadCommentsLater(videoId: String) {
+        commentsJob?.cancel()
+        commentsJob = viewModelScope.launch {
+            val comments = withTimeoutOrNull(VideoLoadLimits.COMMENTS_TIMEOUT_MS) {
+                runCatching { repository.getComments(videoId) }.getOrDefault(emptyList())
+            }.orEmpty()
+            if (comments.isNotEmpty()) playerController.attachComments(videoId, comments)
+        }
+    }
+
+    private fun failVideoLoad(
+        videoId: String,
+        stage: String,
+        error: Throwable?,
+        playerMessage: String?,
+        httpCode: Int? = null
+    ) {
+        if (currentOpen?.videoId != videoId) return
+        _isLoadingVideo.value = false
+        _videoLoadStage.value = "error:$stage"
+        val root = error?.let { rootCause(it) }
+        val code = httpCode ?: root?.let { httpCodeOf(it) }
+        val reason = when {
+            error is VideoLoadTimeoutException && stage == "details" ->
+                "YouTube не ответил за ${error.timeoutMs / 1000} с при получении данных видео. Проверьте интернет, VPN или прокси."
+            error is VideoLoadTimeoutException ->
+                "Видео не начало воспроизводиться за ${error.timeoutMs / 1000} с. Возможно, поток заблокирован или соединение слишком медленное."
+            playerMessage != null ->
+                "Ошибка воспроизведения" + (code?.let { " (HTTP $it)" } ?: "") + ": $playerMessage"
+            error != null -> repository.describeError(root ?: error)
+            else -> "Неизвестная ошибка"
+        }
+        val stageName = when (stage) {
+            "details" -> "получение данных видео"
+            "player" -> "запуск плеера"
+            else -> "начало воспроизведения"
+        }
+        val diag = buildString {
+            appendLine("YouTube X ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            appendLine("Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT}), ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+            appendLine("Видео: $videoId")
+            appendLine("Этап: $stageName")
+            appendLine("Исключение: ${error?.javaClass?.name ?: "-"}")
+            if (root != null && root !== error) appendLine("Причина: ${root.javaClass.name}")
+            appendLine("HTTP-код: ${code ?: "-"}")
+            appendLine("Прокси: ${repository.proxyModeName()}")
+            append("Время: ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", java.util.Locale.US).format(java.util.Date())}")
+        }
+        val err = VideoLoadError(videoId = videoId, stage = stage, message = reason, diagnostics = diag)
+        _videoLoadError.value = err
+        playerController.stopPlaybackKeepInfo()
+        playerController.setLoadError(videoId, reason)
+    }
+
+    private fun rootCause(t: Throwable): Throwable {
+        var cur = t
+        var depth = 0
+        while (cur.cause != null && cur.cause !== cur && depth < 10) {
+            cur = cur.cause!!
+            depth++
+        }
+        return cur
+    }
+
+    private fun httpCodeOf(t: Throwable): Int? {
+        if (t is com.samur005.youtubex.core.innertube.network.LoadErrorDescriber.HttpStatusException) return t.code
+        val m = Regex("(?:HTTP|response code|Response code)[ :=]*(\\d{3})").find(t.message ?: "")
+        return m?.groupValues?.get(1)?.toIntOrNull()
     }
 
     /** Качество по умолчанию отдельно для Wi-Fi и мобильной сети (0 = Авто). */
@@ -429,6 +599,12 @@ class MainViewModel @Inject constructor(
 
     fun playOfflineDownload(entity: DownloadEntity) {
         val path = entity.filePath ?: return
+        openJob?.cancel()
+        watchdogJob?.cancel()
+        commentsJob?.cancel()
+        currentOpen = null
+        _videoLoadError.value = null
+        _isLoadingVideo.value = false
         _isPlayerExpanded.value = true
         playerController.playLocalFile(
             videoId = entity.videoId,
@@ -457,6 +633,12 @@ class MainViewModel @Inject constructor(
     }
 
     fun closePlayer() {
+        openJob?.cancel()
+        watchdogJob?.cancel()
+        commentsJob?.cancel()
+        currentOpen = null
+        _videoLoadError.value = null
+        _isLoadingVideo.value = false
         _isPlayerExpanded.value = false
         playerController.stopAndClear()
     }
@@ -553,4 +735,11 @@ class MainViewModel @Inject constructor(
     fun consumeStatusMessage() {
         _statusMessage.value = null
     }
+}
+
+/** Лимиты ожидания загрузки видео. */
+internal object VideoLoadLimits {
+    const val DETAILS_TIMEOUT_MS = 45_000L
+    const val PLAYBACK_START_TIMEOUT_MS = 30_000L
+    const val COMMENTS_TIMEOUT_MS = 20_000L
 }

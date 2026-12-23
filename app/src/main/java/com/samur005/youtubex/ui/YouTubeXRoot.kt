@@ -93,6 +93,55 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
     val nowPlaying by viewModel.nowPlaying.collectAsStateWithLifecycle()
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsStateWithLifecycle()
     val isLoadingVideo by viewModel.isLoadingVideo.collectAsStateWithLifecycle()
+    val videoLoadError by viewModel.videoLoadError.collectAsStateWithLifecycle()
+    val updateManager = viewModel.updateManager
+    val updateState by updateManager.state.collectAsStateWithLifecycle()
+    val updatePrefs by updateManager.prefs.collectAsStateWithLifecycle()
+    var updateDialogHidden by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    val updateContext = androidx.compose.ui.platform.LocalContext.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+
+    // Не прерывать воспроизведение видео установкой обновления.
+    androidx.compose.runtime.LaunchedEffect(nowPlaying.isPlaying, nowPlaying.isBuffering, nowPlaying.videoDetails) {
+        val active = nowPlaying.isPlaying || (nowPlaying.isBuffering && nowPlaying.videoDetails != null)
+        updateManager.playbackActive = active
+        if (!active) updateManager.onPlaybackBecameIdle()
+    }
+    // Показ нового найденного обновления
+    androidx.compose.runtime.LaunchedEffect(updateState) {
+        if (updateState is com.samur005.youtubex.update.UpdateState.Available) updateDialogHidden = false
+    }
+    // Возврат из системного экрана разрешения на установку
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME &&
+                updateManager.state.value is com.samur005.youtubex.update.UpdateState.NeedsInstallPermission &&
+                updateManager.canInstallPackages()
+            ) {
+                updateManager.retryInstall()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    if (!updateDialogHidden) {
+        com.samur005.youtubex.ui.screens.UpdateDialog(
+            state = updateState,
+            currentVersion = com.samur005.youtubex.BuildConfig.VERSION_NAME,
+            onUpdate = { release, ignoreWifi -> updateManager.startUpdate(release, ignoreWifi) },
+            onLater = { release -> updateManager.later(release) },
+            onSkip = { release -> updateManager.skip(release) },
+            onDismiss = {
+                if (updateState is com.samur005.youtubex.update.UpdateState.Available) {
+                    (updateState as com.samur005.youtubex.update.UpdateState.Available).release.let { updateManager.later(it) }
+                } else updateManager.dismiss()
+            },
+            onOpenInstallPermission = {
+                runCatching { updateContext.startActivity(updateManager.installPermissionIntent()) }
+            },
+            onRetryInstall = { updateManager.retryInstall() }
+        )
+    }
     val downloadSheetDetails by viewModel.downloadSheetDetails.collectAsStateWithLifecycle()
     val sponsorSegments by viewModel.sponsorSegments.collectAsStateWithLifecycle()
     val sponsorSkipNotice by viewModel.sponsorSkipNotice.collectAsStateWithLifecycle()
@@ -183,7 +232,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                     MainTab.HOME -> HomeScreen(
                         state = visibleHomeState,
                         onChipSelected = { viewModel.loadHomeFeed(it) },
-                        onVideoClick = { viewModel.openVideo(it.id) },
+                        onVideoClick = { viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl)) },
                         onDownloadClick = { viewModel.openDownloadSheetForVideoId(it.id) },
                         onRetry = { viewModel.loadHomeFeed(visibleHomeState.selectedChipIndex) }
                     )
@@ -191,7 +240,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                         shorts = shorts,
                         isLoading = shortsLoading,
                         error = shortsError,
-                        onPlayShort = { viewModel.openVideo(it.id) },
+                        onPlayShort = { viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl)) },
                         onDownloadShort = { viewModel.openDownloadSheetForVideoId(it.id) },
                         onRefresh = { viewModel.loadShorts() }
                     )
@@ -199,7 +248,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                         accountState = accountState,
                         state = subsState,
                         onSignInClick = { overlay = OverlayScreen.LOGIN },
-                        onVideoClick = { viewModel.openVideo(it.id) },
+                        onVideoClick = { viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl)) },
                         onDownloadClick = { viewModel.openDownloadSheetForVideoId(it.id) },
                         onRefresh = { viewModel.loadSubscriptions() }
                     )
@@ -231,7 +280,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                 onDeleteHistory = { viewModel.deleteSearchHistory(it) },
                 onVideoClick = {
                     overlay = OverlayScreen.NONE
-                    viewModel.openVideo(it.id)
+                    viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl))
                 },
                 onDownloadClick = { viewModel.openDownloadSheetForVideoId(it.id) }
             )
@@ -251,7 +300,23 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                 onSponsorCategoryChange = { c, e -> viewModel.setSponsorCategoryEnabled(c, e) },
                 onReturnDislikeChange = { viewModel.setReturnDislikeEnabled(it) },
                 onPlayerGesturesChange = { viewModel.setPlayerGesturesEnabled(it) },
-                onHideShortsChange = { viewModel.setHideShorts(it) }
+                onHideShortsChange = { viewModel.setHideShorts(it) },
+                updateSection = {
+                    com.samur005.youtubex.ui.screens.AutoUpdateSection(
+                        prefs = updatePrefs,
+                        state = updateState,
+                        currentVersion = com.samur005.youtubex.BuildConfig.VERSION_NAME,
+                        isDebugBuild = updateManager.isDebugBuild,
+                        onAutoCheckChange = { enabled ->
+                            updateManager.setAutoCheckAsync(enabled)
+                        },
+                        onWifiOnlyChange = { enabled ->
+                            updateManager.setWifiOnlyAsync(enabled)
+                        },
+                        onCheckNow = { updateManager.checkNowAsync() },
+                        onShowUpdate = { updateDialogHidden = false }
+                    )
+                }
             )
             OverlayScreen.LOGIN -> LoginWebViewScreen(
                 onBack = { overlay = OverlayScreen.NONE },
@@ -274,7 +339,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                 onSelectQuality = { viewModel.playerController.selectQuality(it) },
                 onSelectSpeed = { viewModel.playerController.setPlaybackSpeed(it) },
                 onOpenDownloadSheet = { viewModel.openDownloadSheet(it) },
-                onRelatedVideoClick = { viewModel.openVideo(it.id) },
+                onRelatedVideoClick = { viewModel.openVideo(it.id, preview = com.samur005.youtubex.ui.VideoPreview(it.title, it.channelName, it.thumbnailUrl)) },
                 gesturesEnabled = settings.playerGesturesEnabled,
                 onSeekBy = { viewModel.playerController.seekBy(it) },
                 onTemporarySpeed = { speed ->
@@ -285,7 +350,9 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                 sponsorSkipNotice = sponsorSkipNotice,
                 onUndoSponsorSkip = { viewModel.undoSponsorSkip() },
                 showDislikes = settings.returnDislikeEnabled,
-                dislikeCount = dislikeCount
+                dislikeCount = dislikeCount,
+                loadError = videoLoadError,
+                onRetryLoad = { viewModel.retryOpenVideo() }
             )
         }
 

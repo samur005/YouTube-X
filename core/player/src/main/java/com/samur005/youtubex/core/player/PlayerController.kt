@@ -52,10 +52,24 @@ class PlayerController @Inject constructor(
     @Volatile
     var backgroundPlaybackEnabled: Boolean = true
 
+    /** Первый кадр текущего видео уже отрисован. */
+    @Volatile
+    var hasStartedRendering: Boolean = false
+        private set
+
+    /** HTTP-код ответа сервера потоков из последней ошибки плеера, если он известен. */
+    @Volatile
+    var lastPlaybackHttpCode: Int? = null
+        private set
+
     init {
         exoPlayer.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _state.update { it.copy(isPlaying = isPlaying) }
+            }
+
+            override fun onRenderedFirstFrame() {
+                hasStartedRendering = true
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -68,6 +82,7 @@ class PlayerController @Inject constructor(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                lastPlaybackHttpCode = httpCodeOf(error)
                 _state.update {
                     it.copy(
                         isBuffering = false,
@@ -87,6 +102,59 @@ class PlayerController @Inject constructor(
                 delay(500L)
             }
         }
+    }
+
+    private fun httpCodeOf(error: PlaybackException): Int? {
+        var c: Throwable? = error
+        var depth = 0
+        while (c != null && depth < 10) {
+            if (c is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) return c.responseCode
+            c = c.cause
+            depth++
+        }
+        return null
+    }
+
+    /** Добавляет комментарии, загруженные отдельно после начала воспроизведения. */
+    fun attachComments(videoId: String, comments: List<com.samur005.youtubex.core.innertube.model.CommentItem>) {
+        _state.update {
+            val d = it.videoDetails
+            if (it.videoId == videoId && d != null) it.copy(videoDetails = d.copy(comments = comments)) else it
+        }
+    }
+
+    /** Показывает название и канал из карточки сразу при открытии, пока грузятся данные видео. */
+    fun showPreview(videoId: String, title: String, channelName: String, thumbnailUrl: String) {
+        hasStartedRendering = false
+        lastPlaybackHttpCode = null
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        _state.value = NowPlayingState(
+            videoId = videoId,
+            title = title,
+            channelName = channelName,
+            thumbnailUrl = thumbnailUrl,
+            isBuffering = true,
+            playbackSpeed = exoPlayer.playbackParameters.speed
+        )
+    }
+
+    /** Ошибка загрузки/воспроизведения: показывается на странице видео, заголовок из карточки сохраняется. */
+    fun setLoadError(videoId: String, message: String) {
+        _state.update {
+            if (it.videoId == videoId || it.videoId.isBlank()) {
+                it.copy(isBuffering = false, isPlaying = false, errorMessage = message)
+            } else it
+        }
+    }
+
+    fun clearLoadError() {
+        _state.update { if (it.errorMessage != null) it.copy(errorMessage = null) else it }
+    }
+
+    fun stopPlaybackKeepInfo() {
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
     }
 
     @OptIn(UnstableApi::class)

@@ -27,6 +27,8 @@ class StreamExtractorService @Inject constructor(
 ) {
     private val initialized = AtomicBoolean(false)
 
+    fun cancelActiveCalls() = downloader.cancelActiveCalls()
+
     private fun ensureInitialized() {
         if (initialized.compareAndSet(false, true)) {
             NewPipe.init(downloader, Localization("ru", "RU"), ContentCountry("RU"))
@@ -100,19 +102,7 @@ class StreamExtractorService @Inject constructor(
             .filterIsInstance<StreamInfoItem>()
             .mapNotNull { it.toVideoItem() }
 
-        val comments = runCatching {
-            val commentsInfo = CommentsInfo.getInfo(ServiceList.YouTube, url)
-            commentsInfo.relatedItems.orEmpty().take(30).map { c ->
-                CommentItem(
-                    id = c.commentId ?: c.url ?: c.hashCode().toString(),
-                    author = c.uploaderName ?: "Пользователь",
-                    authorAvatarUrl = c.uploaderAvatars.firstOrNull()?.url,
-                    text = c.commentText?.content ?: "",
-                    likeCountText = if (c.likeCount > 0) formatCount(c.likeCount.toLong()) else "",
-                    publishedText = c.textualUploadDate ?: ""
-                )
-            }
-        }.getOrDefault(emptyList())
+        // Комментарии — необязательные данные: грузятся отдельно, после начала воспроизведения (getComments).
 
         val isLive = info.streamType == StreamType.LIVE_STREAM || info.streamType == StreamType.AUDIO_LIVE_STREAM
 
@@ -138,7 +128,7 @@ class StreamExtractorService @Inject constructor(
             audioStreams = audio,
             subtitles = subtitles,
             relatedVideos = related,
-            comments = comments
+            comments = emptyList()
         )
     }
 
@@ -218,5 +208,24 @@ class StreamExtractorService @Inject constructor(
             count >= 1_000 -> "%.1f тыс.".format(count / 1_000.0)
             else -> count.toString()
         }
+    }
+
+    /** Комментарии к видео. Ошибки не критичны — возвращается пустой список. */
+    suspend fun getComments(videoId: String): List<CommentItem> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val url = "https://www.youtube.com/watch?v=$videoId"
+        runCatching {
+            val commentsInfo = CommentsInfo.getInfo(ServiceList.YouTube, url)
+            commentsInfo.relatedItems.orEmpty().take(30).map { c ->
+                CommentItem(
+                    id = c.commentId ?: c.url ?: c.hashCode().toString(),
+                    author = c.uploaderName ?: "Пользователь",
+                    authorAvatarUrl = c.uploaderAvatars.firstOrNull()?.url,
+                    text = c.commentText?.content ?: "",
+                    likeCountText = if (c.likeCount > 0) formatCount(c.likeCount.toLong()) else "",
+                    publishedText = c.textualUploadDate ?: ""
+                )
+            }
+        }.getOrDefault(emptyList())
     }
 }

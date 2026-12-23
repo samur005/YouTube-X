@@ -156,8 +156,16 @@ class YouTubeRepository @Inject constructor(
 
     suspend fun getVideoDetails(videoId: String): VideoDetails =
         streamExtractor.getVideoDetails(videoId)
+    /** Комментарии (необязательные данные, грузятся после старта воспроизведения). */
+    suspend fun getComments(videoId: String) = streamExtractor.getComments(videoId)
 
     fun describeError(t: Throwable): String = LoadErrorDescriber.describe(listOf(t))
+
+    /** Прерывает зависшие HTTP-запросы извлечения (для общего таймаута загрузки видео). */
+    fun cancelExtractionCalls() = streamExtractor.cancelActiveCalls()
+
+    /** Только режим прокси для диагностики, без адреса и учётных данных. */
+    fun proxyModeName(): String = httpClient.getProxyConfig().mode.name
 
     private fun defaultChips(): List<FeedChip> = listOf(
         FeedChip("Все"),

@@ -68,7 +68,8 @@ fun SettingsScreen(
     onSponsorCategoryChange: (SponsorCategory, Boolean) -> Unit = { _, _ -> },
     onReturnDislikeChange: (Boolean) -> Unit = {},
     onPlayerGesturesChange: (Boolean) -> Unit = {},
-    onHideShortsChange: (Boolean) -> Unit = {}
+    onHideShortsChange: (Boolean) -> Unit = {},
+    updateSection: (@androidx.compose.runtime.Composable () -> Unit)? = null
 ) {
     var proxyMode by remember(settings.proxyConfig) { mutableStateOf(settings.proxyConfig.mode) }
     var proxyHost by remember(settings.proxyConfig) { mutableStateOf(settings.proxyConfig.host) }
@@ -405,6 +406,11 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("Сохранить настройки прокси")
+            }
+
+            if (updateSection != null) {
+                Spacer(modifier = Modifier.height(24.dp))
+                updateSection()
             }
 
             Spacer(modifier = Modifier.height(24.dp))

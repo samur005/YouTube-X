@@ -102,7 +102,9 @@ fun WatchScreen(
     sponsorSkipNotice: SponsorSkipNotice? = null,
     onUndoSponsorSkip: () -> Unit = {},
     showDislikes: Boolean = true,
-    dislikeCount: Long? = null
+    dislikeCount: Long? = null,
+    loadError: com.samur005.youtubex.ui.VideoLoadError? = null,
+    onRetryLoad: () -> Unit = {}
 ) {
     var isFullscreen by remember { mutableStateOf(false) }
     var showDescription by remember { mutableStateOf(false) }
@@ -288,9 +290,17 @@ fun WatchScreen(
                 )
             }
 
-            if (isLoadingVideo || state.isBuffering) {
+            if (loadError == null && (isLoadingVideo || state.isBuffering)) {
                 CircularProgressIndicator(
                     color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            }
+
+            if (loadError != null) {
+                VideoLoadErrorPanel(
+                    error = loadError,
+                    onRetry = onRetryLoad,
                     modifier = Modifier.align(Alignment.Center)
                 )
             }
@@ -419,7 +429,7 @@ fun WatchScreen(
             item {
                 Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
                     Text(
-                        text = state.title.ifBlank { "Загрузка..." },
+                        text = state.title.ifBlank { if (isLoadingVideo) "Загрузка..." else "Видео" },
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         color = MaterialTheme.colorScheme.onBackground
                     )
@@ -437,7 +447,10 @@ fun WatchScreen(
                             modifier = Modifier.clickable { showDescription = !showDescription }
                         )
                     }
-                    state.errorMessage?.let { err ->
+                    if (loadError != null) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        VideoLoadErrorDetails(error = loadError, onRetry = onRetryLoad)
+                    } else state.errorMessage?.let { err ->
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = err,
@@ -821,6 +834,72 @@ private fun SponsorSegmentMarkers(
                 topLeft = androidx.compose.ui.geometry.Offset(x1, centerY - halfH),
                 size = androidx.compose.ui.geometry.Size(w.coerceAtMost(right - x1), halfH * 2)
             )
+        }
+    }
+}
+
+
+/** Панель ошибки поверх видео: причина и «Повторить». */
+@Composable
+private fun VideoLoadErrorPanel(
+    error: com.samur005.youtubex.ui.VideoLoadError,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(Color.Black.copy(alpha = 0.75f))
+            .padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "Не удалось загрузить видео",
+            color = Color.White,
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = error.message,
+            color = Color.White,
+            style = MaterialTheme.typography.bodySmall,
+            maxLines = 4,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        androidx.compose.material3.Button(onClick = onRetry) {
+            Text("Повторить")
+        }
+    }
+}
+
+/** Подробности ошибки под заголовком: причина, «Повторить» и «Скопировать диагностику». */
+@Composable
+private fun VideoLoadErrorDetails(
+    error: com.samur005.youtubex.ui.VideoLoadError,
+    onRetry: () -> Unit
+) {
+    val context = LocalContext.current
+    var copied by remember { mutableStateOf(false) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(12.dp)
+    ) {
+        Text(
+            text = error.message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = onRetry) { Text("Повторить") }
+            TextButton(onClick = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("YouTube X диагностика", error.diagnostics))
+                copied = true
+            }) { Text(if (copied) "Скопировано" else "Скопировать диагностику") }
         }
     }
 }

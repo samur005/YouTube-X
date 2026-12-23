@@ -29,6 +29,32 @@ class YouTubeHttpClient @Inject constructor(
 
     fun getProxyConfig(): ProxyConfig = currentProxy
 
+    /**
+     * Клиент для коротких запросов метаданных (извлечение потоков и т.п.) с жёстким лимитом
+     * на весь вызов, включая DNS, соединение и чтение тела. Общий клиент [client] так ограничивать
+     * нельзя: через него идут воспроизведение и скачивание больших файлов.
+     */
+    @Volatile
+    private var cachedBoundedClient: OkHttpClient = buildBounded(cachedClient)
+
+    private fun buildBounded(base: OkHttpClient): OkHttpClient = base.newBuilder()
+        .connectTimeout(BOUNDED_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .readTimeout(BOUNDED_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .callTimeout(BOUNDED_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .build()
+
+    fun boundedClient(): OkHttpClient {
+        val base = cachedClient
+        val bounded = cachedBoundedClient
+        // Пересобираем, если сменился прокси (базовый клиент заменён).
+        if (bounded.connectionPool !== base.connectionPool) {
+            val nb = buildBounded(base)
+            cachedBoundedClient = nb
+            return nb
+        }
+        return bounded
+    }
+
     fun client(): OkHttpClient = cachedClient
 
     fun buildAuthorizedHeaders(requestBuilder: Request.Builder, includeOrigin: Boolean = true) {
@@ -71,6 +97,9 @@ class YouTubeHttpClient @Inject constructor(
     }
 
     companion object {
+        const val BOUNDED_CONNECT_TIMEOUT_SEC = 12L
+        const val BOUNDED_READ_TIMEOUT_SEC = 15L
+        const val BOUNDED_CALL_TIMEOUT_SEC = 20L
         const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }

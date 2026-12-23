@@ -8,7 +8,9 @@ import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import okhttp3.Call
 import java.io.IOException
+import java.util.Collections
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -53,19 +55,36 @@ class YouTubeXDownloader @Inject constructor(
             }
         }
 
-        httpClient.client().newCall(okBuilder.build()).execute().use { response ->
-            if (response.code == 429) {
-                throw ReCaptchaException("reCaptcha Challenge requested", url)
+        val call = httpClient.boundedClient().newCall(okBuilder.build())
+        activeCalls.add(call)
+        return try {
+            call.execute().use { response ->
+                if (response.code == 429) {
+                    throw ReCaptchaException("reCaptcha Challenge requested", url)
+                }
+                val bodyString = response.body?.string() ?: ""
+                val latestUrl = response.request.url.toString()
+                Response(
+                    response.code,
+                    response.message,
+                    response.headers.toMultimap(),
+                    bodyString,
+                    latestUrl
+                )
             }
-            val bodyString = response.body?.string() ?: ""
-            val latestUrl = response.request.url.toString()
-            return Response(
-                response.code,
-                response.message,
-                response.headers.toMultimap(),
-                bodyString,
-                latestUrl
-            )
+        } finally {
+            activeCalls.remove(call)
         }
     }
+
+    /**
+     * Прерывает все выполняющиеся сейчас запросы извлечения. Нужно для общего таймаута:
+     * NewPipeExtractor делает блокирующие вызовы и не реагирует на отмену корутины,
+     * а отмена OkHttp-вызова немедленно разблокирует поток с IOException.
+     */
+    fun cancelActiveCalls() {
+        activeCalls.toList().forEach { runCatching { it.cancel() } }
+    }
+
+    private val activeCalls: MutableSet<Call> = Collections.synchronizedSet(HashSet())
 }
