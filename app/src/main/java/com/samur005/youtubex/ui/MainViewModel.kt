@@ -17,6 +17,10 @@ import com.samur005.youtubex.core.innertube.model.VideoItem
 import com.samur005.youtubex.core.innertube.model.VideoStreamOption
 import com.samur005.youtubex.core.innertube.network.ProxyConfig
 import com.samur005.youtubex.core.innertube.repository.YouTubeRepository
+import com.samur005.youtubex.core.innertube.vanced.ReturnYouTubeDislikeClient
+import com.samur005.youtubex.core.innertube.vanced.SponsorBlockClient
+import com.samur005.youtubex.core.innertube.vanced.SponsorCategory
+import com.samur005.youtubex.core.innertube.vanced.SponsorSegment
 import com.samur005.youtubex.core.player.NowPlayingState
 import com.samur005.youtubex.core.player.PlayerController
 import com.samur005.youtubex.core.ui.theme.ColorStyle
@@ -25,6 +29,7 @@ import com.samur005.youtubex.data.AppIconManager
 import com.samur005.youtubex.data.AppIconStyle
 import com.samur005.youtubex.data.AppSettings
 import com.samur005.youtubex.data.AppSettingsStore
+import com.samur005.youtubex.data.NetworkTypeDetector
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -34,8 +39,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+data class SponsorSkipNotice(
+    val segment: SponsorSegment,
+    val id: Long = System.currentTimeMillis()
+)
 
 data class HomeUiState(
     val isLoading: Boolean = true,
@@ -67,7 +78,10 @@ class MainViewModel @Inject constructor(
     private val watchHistoryDao: WatchHistoryDao,
     private val searchHistoryDao: SearchHistoryDao,
     private val settingsStore: AppSettingsStore,
-    private val appIconManager: AppIconManager
+    private val appIconManager: AppIconManager,
+    private val sponsorBlockClient: SponsorBlockClient,
+    private val returnDislikeClient: ReturnYouTubeDislikeClient,
+    private val networkTypeDetector: NetworkTypeDetector
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = settingsStore.settings
@@ -114,6 +128,22 @@ class MainViewModel @Inject constructor(
 
     private var suggestionJob: Job? = null
 
+    // ---- Vanced: SponsorBlock ----
+    private val _sponsorSegments = MutableStateFlow<List<SponsorSegment>>(emptyList())
+    val sponsorSegments: StateFlow<List<SponsorSegment>> = _sponsorSegments.asStateFlow()
+
+    private val _sponsorSkipNotice = MutableStateFlow<SponsorSkipNotice?>(null)
+    val sponsorSkipNotice: StateFlow<SponsorSkipNotice?> = _sponsorSkipNotice.asStateFlow()
+
+    private val skippedSegmentIds = mutableSetOf<String>()
+    private var sponsorVideoId: String = ""
+    private var sponsorJob: Job? = null
+
+    // ---- Vanced: Return YouTube Dislike ----
+    private val _dislikeCount = MutableStateFlow<Long?>(null)
+    val dislikeCount: StateFlow<Long?> = _dislikeCount.asStateFlow()
+    private var dislikeJob: Job? = null
+
     init {
         viewModelScope.launch {
             settings.collect { s ->
@@ -124,6 +154,88 @@ class MainViewModel @Inject constructor(
         loadHomeFeed()
         loadShorts()
         loadSubscriptions()
+        startSponsorBlockLoop()
+        viewModelScope.launch {
+            nowPlaying.collect { np ->
+                if (np.videoId.isNotBlank() && np.videoId != sponsorVideoId) {
+                    onVideoChangedForVanced(np.videoId)
+                } else if (np.videoId.isBlank() && sponsorVideoId.isNotBlank()) {
+                    sponsorVideoId = ""
+                    _sponsorSegments.value = emptyList()
+                    _sponsorSkipNotice.value = null
+                    _dislikeCount.value = null
+                }
+            }
+        }
+    }
+
+    private fun onVideoChangedForVanced(videoId: String) {
+        sponsorVideoId = videoId
+        skippedSegmentIds.clear()
+        _sponsorSegments.value = emptyList()
+        _sponsorSkipNotice.value = null
+        _dislikeCount.value = null
+        reloadSponsorSegments()
+        dislikeJob?.cancel()
+        dislikeJob = viewModelScope.launch {
+            val votes = returnDislikeClient.getVotes(videoId)
+            if (sponsorVideoId == videoId) _dislikeCount.value = votes?.dislikes
+        }
+    }
+
+    private fun reloadSponsorSegments() {
+        val videoId = sponsorVideoId
+        sponsorJob?.cancel()
+        val s = settings.value
+        if (videoId.isBlank() || !s.sponsorBlockEnabled || s.sponsorCategories.isEmpty()) {
+            _sponsorSegments.value = emptyList()
+            return
+        }
+        sponsorJob = viewModelScope.launch {
+            val segments = sponsorBlockClient.getSegments(videoId, s.sponsorCategories)
+            if (sponsorVideoId == videoId) {
+                _sponsorSegments.value = segments.filter { it.category in settings.value.sponsorCategories }
+            }
+        }
+    }
+
+    private fun startSponsorBlockLoop() {
+        viewModelScope.launch {
+            while (true) {
+                delay(250)
+                val s = settings.value
+                if (!s.sponsorBlockEnabled) continue
+                val segments = _sponsorSegments.value
+                if (segments.isEmpty() || !playerController.exoPlayer.isPlaying) continue
+                if (playerController.state.value.videoId != sponsorVideoId) continue
+                val pos = playerController.currentPositionMs()
+                val active = segments.firstOrNull { seg ->
+                    seg.uuid !in skippedSegmentIds &&
+                        seg.category in s.sponsorCategories &&
+                        pos >= seg.startMs - 50 &&
+                        pos < seg.endMs - 300
+                } ?: continue
+                skippedSegmentIds.add(active.uuid)
+                playerController.seekTo(active.endMs)
+                _sponsorSkipNotice.value = SponsorSkipNotice(active)
+                val noticeId = _sponsorSkipNotice.value?.id
+                launch {
+                    delay(5_000)
+                    if (_sponsorSkipNotice.value?.id == noticeId) _sponsorSkipNotice.value = null
+                }
+            }
+        }
+    }
+
+    fun undoSponsorSkip() {
+        val notice = _sponsorSkipNotice.value ?: return
+        playerController.seekTo(notice.segment.startMs)
+        // не пропускать этот сегмент повторно, пока пользователь его смотрит
+        _sponsorSkipNotice.value = null
+    }
+
+    fun dismissSponsorSkipNotice() {
+        _sponsorSkipNotice.value = null
     }
 
     fun loadHomeFeed(chipIndex: Int = 0) {
@@ -223,7 +335,7 @@ class MainViewModel @Inject constructor(
                     _isLoadingVideo.value = false
                     playerController.playVideo(
                         details = details,
-                        preferredMaxHeight = settings.value.defaultQualityHeight,
+                        preferredMaxHeight = preferredQualityForActiveNetwork(),
                         audioOnly = audioOnly,
                         resumePositionMs = savedPosition
                     )
@@ -233,6 +345,12 @@ class MainViewModel @Inject constructor(
                     _statusMessage.value = "Ошибка открытия видео: ${err.localizedMessage ?: "неизвестная"}"
                 }
         }
+    }
+
+    /** Качество по умолчанию отдельно для Wi-Fi и мобильной сети (0 = Авто). */
+    fun preferredQualityForActiveNetwork(): Int {
+        val s = settings.value
+        return if (networkTypeDetector.isWifiConnection()) s.wifiQualityHeight else s.mobileQualityHeight
     }
 
     fun openDownloadSheetForVideoId(videoId: String) {
@@ -371,6 +489,42 @@ class MainViewModel @Inject constructor(
             settingsStore.setProxyConfig(config)
             _statusMessage.value = "Настройки прокси сохранены"
         }
+    }
+
+    fun setWifiQuality(height: Int) {
+        viewModelScope.launch { settingsStore.setWifiQuality(height) }
+    }
+
+    fun setMobileQuality(height: Int) {
+        viewModelScope.launch { settingsStore.setMobileQuality(height) }
+    }
+
+    fun setSponsorBlockEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsStore.setSponsorBlockEnabled(enabled)
+            settings.first { it.sponsorBlockEnabled == enabled }
+            reloadSponsorSegments()
+        }
+    }
+
+    fun setSponsorCategoryEnabled(category: SponsorCategory, enabled: Boolean) {
+        viewModelScope.launch {
+            settingsStore.setSponsorCategoryEnabled(category, enabled)
+            settings.first { (category in it.sponsorCategories) == enabled }
+            reloadSponsorSegments()
+        }
+    }
+
+    fun setReturnDislikeEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.setReturnDislikeEnabled(enabled) }
+    }
+
+    fun setPlayerGesturesEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.setPlayerGesturesEnabled(enabled) }
+    }
+
+    fun setHideShorts(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.setHideShorts(enabled) }
     }
 
     fun consumeStatusMessage() {

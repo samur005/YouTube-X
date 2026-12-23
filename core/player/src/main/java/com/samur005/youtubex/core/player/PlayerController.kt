@@ -102,7 +102,9 @@ class PlayerController @Inject constructor(
         } else {
             val allStreams = (details.videoOnlyStreams + details.muxedStreams)
                 .filter { it.mimeType.contains("mp4", ignoreCase = true) || !it.isVideoOnly }
-            allStreams.filter { it.height in 1..preferredMaxHeight }.maxByOrNull { it.height }
+            // preferredMaxHeight <= 0 означает «Авто» — выбираем максимальное доступное качество
+            val maxHeight = if (preferredMaxHeight <= 0) Int.MAX_VALUE else preferredMaxHeight
+            allStreams.filter { it.height in 1..maxHeight }.maxByOrNull { it.height }
                 ?: details.muxedStreams.firstOrNull()
                 ?: details.videoOnlyStreams.firstOrNull()
         }
@@ -279,6 +281,20 @@ class PlayerController @Inject constructor(
 
     fun seekTo(positionMs: Long) {
         exoPlayer.seekTo(positionMs.coerceAtLeast(0L))
+    }
+
+    fun seekBy(deltaMs: Long) {
+        val duration = exoPlayer.duration
+        var target = exoPlayer.currentPosition + deltaMs
+        if (duration > 0) target = target.coerceAtMost(duration)
+        exoPlayer.seekTo(target.coerceAtLeast(0L))
+    }
+
+    fun currentPositionMs(): Long = exoPlayer.currentPosition.coerceAtLeast(0L)
+
+    /** Временно меняет скорость (удержание 2x), не трогая отображаемую выбранную скорость. */
+    fun setTemporarySpeed(speed: Float) {
+        exoPlayer.playbackParameters = PlaybackParameters(speed)
     }
 
     fun onAppBackgrounded() {

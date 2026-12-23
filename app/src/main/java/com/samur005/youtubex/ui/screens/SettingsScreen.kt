@@ -45,6 +45,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.samur005.youtubex.core.innertube.network.ProxyConfig
 import com.samur005.youtubex.core.innertube.network.ProxyMode
+import com.samur005.youtubex.core.innertube.vanced.SponsorCategory
 import com.samur005.youtubex.core.ui.theme.ColorStyle
 import com.samur005.youtubex.core.ui.theme.ThemeMode
 import com.samur005.youtubex.data.AppIconStyle
@@ -60,7 +61,14 @@ fun SettingsScreen(
     onBackgroundPlaybackChange: (Boolean) -> Unit,
     onDefaultQualityChange: (Int) -> Unit,
     onSaveToMediaStoreChange: (Boolean) -> Unit,
-    onSaveProxy: (ProxyConfig) -> Unit
+    onSaveProxy: (ProxyConfig) -> Unit,
+    onWifiQualityChange: (Int) -> Unit = {},
+    onMobileQualityChange: (Int) -> Unit = {},
+    onSponsorBlockEnabledChange: (Boolean) -> Unit = {},
+    onSponsorCategoryChange: (SponsorCategory, Boolean) -> Unit = { _, _ -> },
+    onReturnDislikeChange: (Boolean) -> Unit = {},
+    onPlayerGesturesChange: (Boolean) -> Unit = {},
+    onHideShortsChange: (Boolean) -> Unit = {}
 ) {
     var proxyMode by remember(settings.proxyConfig) { mutableStateOf(settings.proxyConfig.mode) }
     var proxyHost by remember(settings.proxyConfig) { mutableStateOf(settings.proxyConfig.host) }
@@ -221,23 +229,96 @@ fun SettingsScreen(
             }
 
             Text(
-                text = "Качество по умолчанию",
+                text = "Качество по умолчанию — Wi-Fi",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onBackground
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(360, 480, 720, 1080).forEach { q ->
-                    SelectableChip(
-                        label = "${q}p",
-                        selected = settings.defaultQualityHeight == q,
-                        onClick = { onDefaultQualityChange(q) },
-                        modifier = Modifier.weight(1f)
-                    )
+            QualityChipsRow(selected = settings.wifiQualityHeight, onSelect = onWifiQualityChange)
+
+            Text(
+                text = "Качество по умолчанию — Мобильная сеть",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onBackground
+            )
+            QualityChipsRow(selected = settings.mobileQualityHeight, onSelect = onMobileQualityChange)
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline, thickness = 0.5.dp)
+
+            // Vanced / ReVanced
+            SectionHeader("Vanced / ReVanced")
+
+            SettingsSwitchRow(
+                title = "SponsorBlock",
+                subtitle = "Автоматически пропускать спонсорские вставки и другие сегменты",
+                checked = settings.sponsorBlockEnabled,
+                onCheckedChange = onSponsorBlockEnabledChange
+            )
+            if (settings.sponsorBlockEnabled) {
+                Column(
+                    modifier = Modifier.padding(start = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    SponsorCategory.entries.forEach { category ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(category.colorArgb.toInt()))
+                                )
+                                Column {
+                                    Text(
+                                        text = category.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onBackground
+                                    )
+                                    if (!category.enabledByDefault) {
+                                        Text(
+                                            text = "Необязательно",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                            Switch(
+                                checked = category in settings.sponsorCategories,
+                                onCheckedChange = { onSponsorCategoryChange(category, it) }
+                            )
+                        }
+                    }
                 }
             }
+
+            SettingsSwitchRow(
+                title = "Return YouTube Dislike",
+                subtitle = "Показывать количество дизлайков рядом с кнопкой «Не нравится»",
+                checked = settings.returnDislikeEnabled,
+                onCheckedChange = onReturnDislikeChange
+            )
+
+            SettingsSwitchRow(
+                title = "Жесты в плеере",
+                subtitle = "Слева — яркость, справа — громкость, удержание — 2x, двойное касание — ±10 с",
+                checked = settings.playerGesturesEnabled,
+                onCheckedChange = onPlayerGesturesChange
+            )
+
+            SettingsSwitchRow(
+                title = "Скрыть Shorts",
+                subtitle = "Убрать вкладку Shorts из нижней панели и Shorts из главной ленты",
+                checked = settings.hideShorts,
+                onCheckedChange = onHideShortsChange
+            )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline, thickness = 0.5.dp)
 
@@ -377,5 +458,51 @@ private fun SelectableChip(
             color = if (selected) MaterialTheme.colorScheme.inverseOnSurface
             else MaterialTheme.colorScheme.onBackground
         )
+    }
+}
+
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onBackground
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun QualityChipsRow(selected: Int, onSelect: (Int) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        listOf(0 to "Авто", 1080 to "1080p", 720 to "720p", 480 to "480p", 360 to "360p").forEach { (q, label) ->
+            SelectableChip(
+                label = label,
+                selected = selected == q,
+                onClick = { onSelect(q) },
+                modifier = Modifier.weight(1f)
+            )
+        }
     }
 }

@@ -93,6 +93,9 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsStateWithLifecycle()
     val isLoadingVideo by viewModel.isLoadingVideo.collectAsStateWithLifecycle()
     val downloadSheetDetails by viewModel.downloadSheetDetails.collectAsStateWithLifecycle()
+    val sponsorSegments by viewModel.sponsorSegments.collectAsStateWithLifecycle()
+    val sponsorSkipNotice by viewModel.sponsorSkipNotice.collectAsStateWithLifecycle()
+    val dislikeCount by viewModel.dislikeCount.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -103,6 +106,18 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
             snackbarHostState.showSnackbar(msg)
             viewModel.consumeStatusMessage()
         }
+    }
+
+    LaunchedEffect(settings.hideShorts) {
+        if (settings.hideShorts && currentTab == MainTab.SHORTS) currentTab = MainTab.HOME
+    }
+
+    val visibleHomeState = remember(homeState, settings.hideShorts) {
+        if (settings.hideShorts) {
+            homeState.copy(
+                videos = homeState.videos.filterNot { it.isShort }
+            )
+        } else homeState
     }
 
     BackHandler(enabled = isPlayerExpanded || overlay != OverlayScreen.NONE) {
@@ -139,7 +154,7 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                         containerColor = MaterialTheme.colorScheme.background,
                         tonalElevation = 0.dp
                     ) {
-                        MainTab.entries.forEach { tab ->
+                        MainTab.entries.filter { !(settings.hideShorts && it == MainTab.SHORTS) }.forEach { tab ->
                             NavigationBarItem(
                                 selected = currentTab == tab,
                                 onClick = { currentTab = tab },
@@ -165,11 +180,11 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
             ) {
                 when (currentTab) {
                     MainTab.HOME -> HomeScreen(
-                        state = homeState,
+                        state = visibleHomeState,
                         onChipSelected = { viewModel.loadHomeFeed(it) },
                         onVideoClick = { viewModel.openVideo(it.id) },
                         onDownloadClick = { viewModel.openDownloadSheetForVideoId(it.id) },
-                        onRetry = { viewModel.loadHomeFeed(homeState.selectedChipIndex) }
+                        onRetry = { viewModel.loadHomeFeed(visibleHomeState.selectedChipIndex) }
                     )
                     MainTab.SHORTS -> ShortsScreen(
                         shorts = shorts,
@@ -227,7 +242,14 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                 onBackgroundPlaybackChange = { viewModel.setBackgroundPlayback(it) },
                 onDefaultQualityChange = { viewModel.setDefaultQuality(it) },
                 onSaveToMediaStoreChange = { viewModel.setSaveToMediaStore(it) },
-                onSaveProxy = { viewModel.saveProxyConfig(it) }
+                onSaveProxy = { viewModel.saveProxyConfig(it) },
+                onWifiQualityChange = { viewModel.setWifiQuality(it) },
+                onMobileQualityChange = { viewModel.setMobileQuality(it) },
+                onSponsorBlockEnabledChange = { viewModel.setSponsorBlockEnabled(it) },
+                onSponsorCategoryChange = { c, e -> viewModel.setSponsorCategoryEnabled(c, e) },
+                onReturnDislikeChange = { viewModel.setReturnDislikeEnabled(it) },
+                onPlayerGesturesChange = { viewModel.setPlayerGesturesEnabled(it) },
+                onHideShortsChange = { viewModel.setHideShorts(it) }
             )
             OverlayScreen.LOGIN -> LoginWebViewScreen(
                 onBack = { overlay = OverlayScreen.NONE },
@@ -250,7 +272,18 @@ fun YouTubeXRoot(viewModel: MainViewModel) {
                 onSelectQuality = { viewModel.playerController.selectQuality(it) },
                 onSelectSpeed = { viewModel.playerController.setPlaybackSpeed(it) },
                 onOpenDownloadSheet = { viewModel.openDownloadSheet(it) },
-                onRelatedVideoClick = { viewModel.openVideo(it.id) }
+                onRelatedVideoClick = { viewModel.openVideo(it.id) },
+                gesturesEnabled = settings.playerGesturesEnabled,
+                onSeekBy = { viewModel.playerController.seekBy(it) },
+                onTemporarySpeed = { speed ->
+                    viewModel.playerController.setTemporarySpeed(speed ?: nowPlaying.playbackSpeed)
+                },
+                currentSpeed = nowPlaying.playbackSpeed,
+                sponsorSegments = if (settings.sponsorBlockEnabled) sponsorSegments else emptyList(),
+                sponsorSkipNotice = sponsorSkipNotice,
+                onUndoSponsorSkip = { viewModel.undoSponsorSkip() },
+                showDislikes = settings.returnDislikeEnabled,
+                dislikeCount = dislikeCount
             )
         }
 
